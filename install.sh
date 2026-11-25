@@ -13,6 +13,9 @@ echo "Installing dependencies with Homebrew..."
 # Install Brewfile dependencies
 brew bundle --file=homebrew/Brewfile
 
+echo "Installing runtimes and global tools with mise..."
+mise install
+
 echo "Installing uv tools..."
 ./uv-tools.sh
 

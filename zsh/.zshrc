@@ -4,7 +4,7 @@ export ZSH="$HOME/.oh-my-zsh"
 # See https://github.com/robbyrussell/oh-my-zsh/wiki/Themes
 ZSH_THEME="robbyrussell"
 
-plugins=(git docker dotenv git-prompt git-auto-fetch asdf)
+plugins=(git docker dotenv git-prompt git-auto-fetch mise)
 
 source $ZSH/oh-my-zsh.sh
 
@@ -91,12 +91,10 @@ function prefix_date() {
 # Rancher-desktop config
 export PATH="$HOME/.rd/bin:$PATH"
 
-export PATH="${ASDF_DATA_DIR:-$HOME/.asdf}/shims:$PATH"
 
 # Necessary for uv tools
 export PATH="/Users/sergi.ferriz/.local/bin:$PATH"
 
-alias asdf_install="$HOME/asdf_install.sh"
 
 # FZF
 

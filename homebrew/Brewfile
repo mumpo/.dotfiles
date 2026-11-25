@@ -1,9 +1,8 @@
 brew "wget"
 brew "ripgrep"
-brew "asdf"
-# Dependencies for asdf-nodejs
+brew "mise"
+# Used by mise to verify node downloads
 brew "gpg"
-brew "gawk"
 # JS runtime
 brew "oven-sh/bun/bun"
 # Fuzzy finder

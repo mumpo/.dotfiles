@@ -1,0 +1,17 @@
+[tools]
+node = "24"
+go = "1.27.3"
+rust = { version = "1.98.0", components = "rust-analyzer" }
+golangci-lint = "2.15.0"
+yarn = "1.22.22"
+
+# Go LSP / tooling
+"go:golang.org/x/tools/gopls" = "latest"
+"go:github.com/golangci/golines" = "latest"
+"go:github.com/nametake/golangci-lint-langserver" = "latest"
+
+# npm globals
+"npm:vscode-langservers-extracted" = "latest"
+# chromium-bidi@157.0.8090-0 was manually published by Google (no provenance), which trips aube's trust policy
+"npm:@mermaid-js/mermaid-cli" = { version = "latest", trust_policy_excludes = ["chromium-bidi@157.0.8090-0"] }
+"npm:aws-cdk" = "latest"

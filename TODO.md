@@ -1,8 +1,5 @@
 # TODO
 
-## asdf
-- Fix zsh autocompletions
-
 ## nvim
 - Fold all tests
 - DAP 
