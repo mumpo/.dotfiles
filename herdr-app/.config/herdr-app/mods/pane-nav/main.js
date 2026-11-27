@@ -4,7 +4,7 @@
 // (`pane-nav.left`, ...) reach it without opening an overlay.
 
 import { View, div } from "gpui-kit";
-import { exec, focused, nextCommand, run } from "herdr";
+import { exec, focused, nextCommand, run, spaces } from "herdr";
 
 const KEYS = { left: "ctrl+h", down: "ctrl+j", up: "ctrl+k", right: "ctrl+l" };
 const VIM = /^g?(view|l?n?vim?x?)(diff)?$/;
@@ -21,12 +21,28 @@ async function go(direction) {
   run("pane.go", { direction });
 }
 
+// cmd-shift-up/down: step through the sidebar's rows (each space's tabs, in the
+// order the Spaces list draws them: this computer first, then machines by name;
+// settled tabs hidden unless selected), wrapping at the ends.
+function stepSidebar(by) {
+  const all = spaces();
+  const machines = [null, ...[...new Set(all.map((s) => s.machine).filter(Boolean))].sort()];
+  const tabs = machines.flatMap((m) => all.filter((s) => (s.machine ?? null) === m)
+    .flatMap((s) => (s.tabs ?? []).filter((c) => !c.settled || c.active).map((c) => ({ ...c, space: s }))));
+  if (!tabs.length) return;
+  const now = tabs.findIndex((c) => c.active && c.space.active);
+  const next = tabs[(now < 0 ? (by > 0 ? 0 : tabs.length - 1) : (now + by + tabs.length) % tabs.length)];
+  run("tab.select", { id: next.id });
+}
+
 export default class PaneNav extends View {
   init(_props, cx) {
     cx.spawn(async () => {
       for (;;) {
         const c = await nextCommand();
         if (KEYS[c]) go(c);
+        else if (c === "sidebar-up") stepSidebar(-1);
+        else if (c === "sidebar-down") stepSidebar(1);
       }
     });
   }

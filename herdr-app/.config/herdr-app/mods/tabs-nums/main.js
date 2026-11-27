@@ -11,6 +11,17 @@ function find(node, id) {
   return null;
 }
 
+// A tab's label: its own name when someone gave one, else what runs in it:
+// the agent session's own title, else the program (zsh for a plain shell).
+function tabName(c, ps) {
+  if (c.named) return c.name;
+  const mine = ps.filter((p) => p.tab === c.id);
+  const p = mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
+  // An agent sets its terminal title to what the session is about; drop the status glyph before it.
+  const title = p?.program?.agent ? p.title?.replace(/^[^\p{L}\p{N}]+/u, "").trim() : "";
+  return title || p?.program?.name || "Terminal";
+}
+
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
@@ -81,7 +92,7 @@ export default class Tabs extends View {
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
       const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
-      const name = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+      const name = tabName(c, panes());
       const tab = h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(6).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
         .when(i <= active, el => el.on_size_change((_size, cx) => { this.scroll.scroll_to_item(active); cx.notify(); }))
@@ -94,6 +105,7 @@ export default class Tabs extends View {
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+        .child(div().flex_none().text_color(t.dim).child(String(i + 1)))
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().when(c.active, el => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
         .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))

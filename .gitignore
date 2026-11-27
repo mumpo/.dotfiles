@@ -54,6 +54,8 @@ herdr-app/.config/herdr-app/themes/
 herdr-app/.config/herdr-app/themes/*
 !herdr-app/.config/herdr-app/themes/github-*.json
 !herdr-app/.config/herdr-app/mods/spaces-nums/
+!herdr-app/.config/herdr-app/mods/sidebar-switch/
+!herdr-app/.config/herdr-app/mods/quick-jump/
 !herdr-app/.config/herdr-app/mods/github-agents/
 !herdr-app/.config/herdr-app/mods/github-files/
 # Local overrides for the installed gitview plugin.

@@ -3,7 +3,7 @@
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, theme, shared, setShared, watchFolder, window, layout, settings } from "herdr";
 
@@ -44,6 +44,17 @@ export function glyph(status) {
 
 export function tone(t, status) {
   return t[status] ?? t.unknown;
+}
+
+// A tab's label: its own name when someone gave one, else what runs in it:
+// the agent session's own title, else the program (zsh for a plain shell).
+function tabName(c, ps) {
+  if (c.named) return c.name;
+  const mine = ps.filter((p) => p.tab === c.id);
+  const p = mine.find((p) => p.program?.agent) ?? mine.find((p) => p.focused) ?? mine[0];
+  // An agent sets its terminal title to what the session is about; drop the status glyph before it.
+  const title = p?.program?.agent ? p.title?.replace(/^[^\p{L}\p{N}]+/u, "").trim() : "";
+  return title || p?.program?.name || "Terminal";
 }
 
 export default class Spaces extends View {
@@ -296,7 +307,7 @@ export default class Spaces extends View {
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed) {
     const rows = this.ordered();
-    const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
+    const draw = (r) => (collapsed ? this.compact(r, t) : this.block(r, t));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
@@ -381,6 +392,41 @@ export default class Spaces extends View {
       .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)))
       .when(g.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+  }
+
+  // A space's row with its tabs beneath it, joined by tree lines. Settled tabs
+  // stay hidden unless selected, as navigation (pane-nav) skips them too.
+  block(r, t) {
+    const space = spaces().find((s) => s.id === r.w.id);
+    const shown = (space?.tabs ?? []).filter((c) => !c.settled || c.active);
+    const ps = panes();
+    return v_flex().flex_none().child(this.row(r, t)).children(shown.map((c, n) => this.tabRow(c, space, r.tree, n === shown.length - 1, ps, t)));
+  }
+
+  tabRow(c, space, tree, last, ps, t) {
+    const program = ps.find((p) => p.tab === c.id && p.program?.agent)?.program ?? ps.find((p) => p.tab === c.id)?.program;
+    const name = tabName(c, ps);
+    const on = c.active && space.active;
+    // Quick jump (the quick-jump mod): a badge while its letters still match what was typed.
+    const jump = shared("quickjump");
+    const typed = jump?.typed ?? "";
+    const badge = jump?.labels?.[c.id]?.startsWith(typed) ? jump.labels[c.id] : null;
+    return h_flex().id(`sidebar-tab-${c.id}`).h(24).flex_none().pl(tree ? 40 : 18).pr(8).gap(6).items_center().rounded(6).text_size(12)
+      .cursor_pointer()
+      .text_color(on ? t.foreground : t.muted)
+      .when(on, (el) => el.bg(t.selected))
+      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); if (e.click_count === 2) run("tab.rename", { id: c.id }); })
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
+      .on_click((_e, cx) => { cx.stop_propagation(); run("tab.select", { id: c.id }); })
+      .child(div().w(14).flex_none().text_color(t.dim).child(last ? "\u2514" : "\u251c"))
+      .when(Boolean(program?.icon), (el) => el.child(program.tint ? svg(program.icon).size(13).flex_none().text_color(t.muted) : image(program.icon).size(13).flex_none()))
+      .child(div().flex_1().min_w(0).truncate().when(on, (el) => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
+      .when(c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+      .when(c.status === "blocked" || c.status === "done", (el) => el.child(div().size(6).flex_none().rounded(3).bg(t[c.status])))
+      .when(Boolean(badge), (el) => el.child(h_flex().flex_none().h(16).px(5).rounded(4).items_center().bg("#f5c518").text_size(11).text_color("#1b1b1b")
+        .child(div().font_bold().child(badge.slice(0, typed.length)))
+        .child(div().child(badge.slice(typed.length)))));
   }
 
   row({ w, i, g, tree }, t) {
@@ -475,7 +521,7 @@ export default class Spaces extends View {
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
-        .when(!collapsed, el => el.child(div().text_size(14).font_semibold().text_color(t.foreground).child("Spaces")))
+        .when(!collapsed, el => el.child(div()))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always")
