@@ -212,6 +212,7 @@ export default class BranchPicker extends View {
     this.cx.spawn(async cx => {
       try {
         await task();
+        await this.syncLabel(target);
         if (rememberBranch) {
           const old = (shared(STORE) || {})[key] || {};
           this.save({ recent: remember(old.recent || [], rememberBranch) }, key);
@@ -232,6 +233,15 @@ export default class BranchPicker extends View {
       }
       cx.notify();
     });
+  }
+
+  // The host's space.branch lags behind checkouts made here; show git's answer until it catches up.
+  async syncLabel(target) {
+    try {
+      const head = await this.api.git(["symbolic-ref", "--quiet", "--short", "HEAD"], true);
+      const label = head.code === 0 ? head.stdout.trim() : `Detached HEAD · ${(await this.api.git(["rev-parse", "--short", "HEAD"], true)).stdout.trim()}`;
+      this.label = { space: target?.space, stale: spaces().find(s => s.id === target?.space)?.branch, label };
+    } catch { this.label = null; }
   }
 
   checkout(branch) {
@@ -400,6 +410,8 @@ export default class BranchPicker extends View {
     const t = theme(), space = spaces().find(s => s.active), list = agents();
     // Space changes invalidate in-flight reads without retargeting an operation.
     if (this.open && this.target?.space !== space?.id) { this.open = false; this.generation++; }
+    if (this.label && (this.label.space !== space?.id || space.branch !== this.label.stale)) this.label = null;
+    const branchLabel = this.label?.label || space?.branch || "Git branches";
     // A check also materializes the picker, which is otherwise deferred by Popover.
     if (checking()) return this.picker();
     const label = (name, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${name}.svg`).size(13)).child(text);
@@ -410,7 +422,7 @@ export default class BranchPicker extends View {
       .child(label(space?.machine ? "server" : "monitor", space?.machine || "This computer"))
       .child(Popover.new("branch-picker-popover").open(this.open).anchor("bottom_left")
         .on_open_change(open => this.change(open))
-        .trigger(div().id("branch-picker-trigger").px(5).py(3).rounded(4).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).child(label("branch", space?.branch || "Git branches")))
+        .trigger(div().id("branch-picker-trigger").px(5).py(3).rounded(4).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).child(label("branch", branchLabel)))
         .content(this.picker()))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
         .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`))))
