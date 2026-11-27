@@ -89,6 +89,10 @@ herdr-app/.config/herdr-app/mods/gitview-diff/*
 !herdr-app/.config/herdr-app/mods/project-picker/
 !herdr-app/.config/herdr-app/mods/prs/
 !herdr-app/.config/herdr-app/mods/markdown/
+!herdr-app/.config/herdr-app/mods/todo/
+herdr-app/.config/herdr-app/mods/todo/*.d.ts
+herdr-app/.config/herdr-app/mods/todo/jsconfig.json
+herdr-app/.config/herdr-app/mods/todo/__pycache__/
 !herdr-app/.config/herdr-app/mods/tabs-nums/
 !herdr-app/.config/herdr-app/mods/pane-nav/
 !herdr-app/.config/herdr-app/mods/workspace-palette/

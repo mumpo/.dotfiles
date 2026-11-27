@@ -51,6 +51,9 @@ brew "id3v2"
 brew "mp4v2"
 # Python package manager (faster than pipx)
 brew "uv"
+# Herdr To do storage and Claude prompt hook
+brew "python"
+brew "jq"
 # Helm CLI
 brew "helm"
 # Alternative to docker desktop for macOS

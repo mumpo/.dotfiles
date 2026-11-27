@@ -89,6 +89,7 @@ function entries() {
     ["changes", "Changes", "git diff source control"],
     ["prs", "PRs", "pull requests github"],
     ["markdown", "Markdown", "md preview viewer"],
+    ["todo", "To do", "todo to-do tasks checklist checkbox"],
   ]) {
     list.push({ name: `tabs-nums.toggle-${id}`, args: {}, group: "Layout",
       title: `Toggle ${title} sidebar`, words: `panel sidebar ${words}` });

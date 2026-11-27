@@ -27,12 +27,12 @@ export default class Tabs extends View {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       for (;;) {
         const command = await nextCommand();
         const id = command.replace(/^toggle-/, "");
-        if (["files", "changes", "prs", "markdown"].includes(id) && command === `toggle-${id}`) {
-          this.togglePanel(id);
+        if (["files", "changes", "prs", "markdown", "todo"].includes(id) && command === `toggle-${id}`) {
+          this.togglePanel(id, cx);
         }
       }
     });
@@ -66,13 +66,14 @@ export default class Tabs extends View {
     localStorage.setItem("panels", JSON.stringify(this.panels));
   }
 
-  togglePanel(id) {
+  togglePanel(id, cx) {
     const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
     if (!panel || !body?.children?.some(child => child.id === id)) return;
     if (!panel.hidden && body.active === id) run("layout.hide", { id: "panel" });
     else {
       run("layout.select", { stack: "panel-body", child: id });
       run("layout.show", { id: "panel" });
+      if (id === "todo") cx.timer.after(100, () => run("todo.focus:panel"));
     }
   }
 
@@ -121,13 +122,13 @@ export default class Tabs extends View {
       : 10;
     const panel = find(root, "panel"), body = find(root, "panel-body");
     const enabled = shared("workspace.panels") ?? ["files", "changes"];
-    this.syncPanel(space, panel, body, [...enabled, "prs", "markdown"]);
+    this.syncPanel(space, panel, body, [...enabled, "prs", "markdown", "todo"]);
     const panelButton = (id, label, icon) => {
       const on = panel && !panel.hidden && body?.active === id;
       return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
         .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
         .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click(() => this.togglePanel(id)).child(svg(icon).size(14)).child(label);
+        .on_click((_e, cx) => this.togglePanel(id, cx)).child(svg(icon).size(14)).child(label);
     };
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
@@ -140,6 +141,7 @@ export default class Tabs extends View {
       .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
       .child(panelButton("prs", "PRs", "mods/prs/pr.svg"))
       .child(panelButton("markdown", "Markdown", "mods/markdown/markdown.svg"))
+      .child(panelButton("todo", "To do", "mods/todo/checkbox.svg"))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-nums/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs-nums/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs-nums/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

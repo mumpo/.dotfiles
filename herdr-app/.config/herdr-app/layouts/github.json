@@ -175,6 +175,13 @@
                       "content": {
                         "mod": "markdown"
                       }
+                    },
+                    {
+                      "id": "todo",
+                      "type": "block",
+                      "content": {
+                        "mod": "todo"
+                      }
                     }
                   ],
                   "active": "files"

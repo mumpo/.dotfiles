@@ -11,6 +11,17 @@
         ],
         "matcher": "*"
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"$HOME/.claude/hooks/herdr-todo.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }
