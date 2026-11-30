@@ -1,6 +1,6 @@
 {
   "id": "root",
-  "ui_font": "Inter",
+  "ui_font": "Fira Sans",
   "cloned_from": {
     "name": "main",
     "version": "0.1.15"

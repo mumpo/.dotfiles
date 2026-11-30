@@ -33,9 +33,10 @@ const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
 
-// What a stored color name looks like on an avatar (the same in every mod
-// that draws space avatars): one strong color per hue, light and dark alike.
-const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
+// Space avatars: the selected space is blue, every other one gray (strong enough
+// for white digits, light and dark alike).
+// GitHub's own blues: its light accent and its dark-mode button blue.
+const MARK = { selected: { light: "#0969da", dark: "#1f6feb" }, idle: "#a0a7b0" };
 
 // A space speaks up only when something in it needs you.
 export function glyph(status) {
@@ -372,26 +373,11 @@ export default class Spaces extends View {
     });
   }
 
-  // Only what's unusual, after the name: "herdr \u00b7 spike \u21912 \u21931". The repo or
-  // branch goes when the name already says it (a worktree is named after its branch),
-  // and master/main go: nearly every space is on one.
-  gitTail(g, tree, name, t) {
-    const raw = g.branch ?? "detached";
-    const same = (a) => a.toLowerCase() === name.toLowerCase();
-    const branch = same(raw) || raw === "master" || raw === "main" ? "" : raw;
-    const repo = tree || same(g.name) ? "" : g.name;
-    const where = [repo, branch].filter(Boolean).join(" \u00b7 ");
-    return h_flex()
-      .flex_1()
-      .min_w(0)
-      .gap(5)
-      .justify_end()
-      .items_center()
-      .text_size(11.5)
-      .text_color(t.dim)
-      .when(Boolean(where), (el) => el.child(div().min_w(0).truncate().child(where)))
-      .when(g.ahead > 0, (el) => el.child(div().flex_none().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
-      .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+  // Ahead/behind counts, at the right of the name's line.
+  gitTail(g, t) {
+    return h_flex().flex_none().gap(5).items_center().text_size(11.5)
+      .when(g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
+      .when(g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
   // A space's row with its tabs beneath it, joined by tree lines. Settled tabs
@@ -411,7 +397,10 @@ export default class Spaces extends View {
     const jump = shared("quickjump");
     const typed = jump?.typed ?? "";
     const badge = jump?.labels?.[c.id]?.startsWith(typed) ? jump.labels[c.id] : null;
-    return h_flex().id(`sidebar-tab-${c.id}`).h(24).flex_none().pl(tree ? 40 : 18).pr(8).gap(6).items_center().rounded(6).text_size(12)
+    // Only agent sessions (long titles) may take a second line; every other tab is a fixed one-line row.
+    const multi = !c.named && ps.some((p) => p.tab === c.id && p.program?.agent);
+    const line = 18 + 6;
+    return h_flex().id(`sidebar-tab-${c.id}`).relative().flex_none().when(multi, (el) => el.min_h(24).py(4)).when(!multi, (el) => el.h(24)).pl(18).pr(8).gap(6).items_center().rounded(6).text_size(12)
       .cursor_pointer()
       .text_color(on ? t.foreground : t.muted)
       .when(on, (el) => el.bg(t.selected))
@@ -419,9 +408,14 @@ export default class Spaces extends View {
       .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); if (e.click_count === 2) run("tab.rename", { id: c.id }); })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu", kind: "popup", width: 200, props: { tab: "tab", target: { id: c.id, space: space.id } } }); })
       .on_click((_e, cx) => { cx.stop_propagation(); run("tab.select", { id: c.id }); })
-      .child(div().w(14).flex_none().text_color(t.dim).child(last ? "\u2514" : "\u251c"))
+      // Tree line drawn as boxes so it runs unbroken through rows of any height:
+      // a vertical bar (to the middle on the last tab) and a stub toward the icon.
+      .child(div().absolute().left(line).top(0).w(1).bg(t.border).when(last, (el) => el.h("50%")).when(!last, (el) => el.bottom(0)))
+      .child(div().absolute().left(line).top("50%").w(8).h(1).bg(t.border))
+      .child(div().w(14).flex_none())
       .when(Boolean(program?.icon), (el) => el.child(program.tint ? svg(program.icon).size(13).flex_none().text_color(t.muted) : image(program.icon).size(13).flex_none()))
-      .child(div().flex_1().min_w(0).truncate().when(on, (el) => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
+      // Agent titles: up to two lines (16px each), the rest cut. Others: one line, ellipsis.
+      .child(div().flex_1().min_w(0).when(multi, (el) => el.line_height("16px").max_h(32).overflow_hidden().whitespace_normal()).when(!multi, (el) => el.truncate()).when(on, (el) => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
       .when(c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
       .when(c.status === "blocked" || c.status === "done", (el) => el.child(div().size(6).flex_none().rounded(3).bg(t[c.status])))
       .when(Boolean(badge), (el) => el.child(h_flex().flex_none().h(16).px(5).rounded(4).items_center().bg("#f5c518").text_size(11).text_color("#1b1b1b")
@@ -432,14 +426,14 @@ export default class Spaces extends View {
   row({ w, i, g, tree }, t) {
     const on = w.active;
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
-    const colors = shared("space.colors") ?? {};
-    const color = colors[w.id] ?? "ansi6";
-    const fill = color.startsWith("#") ? color : (MARK[color] ?? t[color]);
+    // Nested under its main checkout, or a linked worktree whose main one isn't open.
+    const worktree = Boolean(tree || g?.linked);
+    const fill = on ? MARK.selected[settings().dark ? "dark" : "light"] : MARK.idle;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .py(6)
+      .py(4)
       .text_size(12)
       .flex_none()
       .justify_center()
@@ -480,10 +474,15 @@ export default class Spaces extends View {
         h_flex()
           .gap(9)
           .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/branch.svg").size(13).text_color(t.dim)))
-          .when(!tree, el => el.child(h_flex().size(18).flex_none().rounded(5).bg(fill).items_center().justify_center().text_size(10.5).font_bold().text_color("#ffffff").child(String(i + 1))))
-          .child(div().flex_shrink(0).max_w(150).truncate().text_color(t.foreground).child(w.name))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1()),
+          .child(h_flex().size(24).flex_none().rounded(12).bg(fill).items_center().justify_center().text_size(12).font_bold().text_color("#ffffff").child(String(i + 1)))
+          .child(v_flex().flex_1().min_w(0)
+            .child(h_flex().gap(6).items_center()
+              // A worktree is named by its repo, after a tree icon; the branch line says which one.
+              .when(worktree, (el) => el.child(div().flex_none().text_size(14).text_color(t.dim).font_family(settings().font_family ?? "JetBrainsMono Nerd Font").child("\u{F0E69}")))
+              .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(worktree ? g.name : w.name))
+              .when(Boolean(g), (el) => el.child(this.gitTail(g, t))))
+            // The branch, in every git space (main ones too), under the name.
+            .when(Boolean(g), (el) => el.child(div().min_w(0).mt(-2).truncate().text_size(11).text_color(t.dim).tooltip(g.branch).child(g.branch)))),
       );
   }
 
@@ -506,18 +505,6 @@ export default class Spaces extends View {
   render() {
     const t = theme();
     const collapsed = narrow();
-    const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-    const sp = spaces();
-    const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
-    for (const p of sp) {
-      if (kept[p.id] || p.name === "~") continue;
-      const uses = c => Object.values(kept).filter(v => v === c).length;
-      kept[p.id] = palette.reduce((best, c) => uses(c) < uses(best) ? c : best);
-      changed = true;
-    }
-    if (changed) setShared("space.colors", kept);
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
