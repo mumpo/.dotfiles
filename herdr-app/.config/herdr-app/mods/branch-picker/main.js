@@ -229,7 +229,8 @@ export default class BranchPicker extends View {
         this.busy = false;
         this.pending = null;
         if (generation === this.generation && this.open) this.error = String(e.message || e);
-        else notify({ title: label, body: String(e.message || e), level: "error" });
+        // Also toast: the inline error can be clipped by the popup, and the popup may have closed meanwhile.
+        notify({ title: `${activity === "pull" ? "Pull" : activity === "push" ? "Push" : label} failed`, body: String(e.message || e).slice(0, 2000), level: "error" });
       }
       cx.notify();
     });
@@ -368,6 +369,9 @@ export default class BranchPicker extends View {
         .child(div().id("bp-close").px(6).py(4).text_color(t.dim).cursor_pointer().on_click(() => this.change(false)).child("Esc")))
       .when(!this.screen, el => el.child(h_flex().h(36).flex_none().px(10).gap(8).items_center().rounded(7).border_1().border_color(t.input)
         .child(icon("search")).child(Input.new(this.input).flex_1().h_full().text_color(t.foreground))))
+      .when(Boolean(this.error), el => el.child(v_flex().gap(6).p(8).rounded(6).bg(t.background)
+        .child(div().text_color(t.blocked).child(this.error))
+        .child(div().id("bp-retry").text_color(t.accent).cursor_pointer().on_click(() => { if (!this.busy) this.retry ? this.retry() : this.reload(); }).child("Retry"))))
       .when(Boolean(this.screen?.detail), el => el.child(div().px(6).text_color(t.muted).child(this.screen?.detail || "")))
       .when(form && this.screen?.action !== "delete", el => el.child(h_flex().h(36).px(10).rounded(7).border_1().border_color(t.input).child(Input.new(this.form).flex_1().text_color(t.foreground))))
       .when(form, el => el.child(h_flex().id("bp-submit").px(12).py(8).gap(8).items_center().rounded(6).cursor_pointer().bg(this.screen?.action === "delete" ? t.blocked : t.accent).text_color(t.accent_foreground)
@@ -377,9 +381,6 @@ export default class BranchPicker extends View {
       .when(!form, el => el.child(v_flex().id("bp-list").h(this.screen ? Math.max(64, Math.min(listHeight, rows.length * 32)) : listHeight).min_h(0).overflow_y_scrollbar().track_scroll(this.scroll)
         .children(rows.map((row, index) => this.row(row, index, t)))))
       .when(!this.loading && !form && !rows.length && Boolean(this.data), el => el.child(div().px(6).text_color(t.dim).child("No matches")))
-      .when(Boolean(this.error), el => el.child(v_flex().gap(6).p(8).rounded(6).bg(t.background)
-        .child(div().text_color(t.blocked).child(this.error))
-        .child(div().id("bp-retry").text_color(t.accent).cursor_pointer().on_click(() => { if (!this.busy) this.retry ? this.retry() : this.reload(); }).child("Retry"))))
       .child(div().px(6).text_size(10.5).text_color(t.dim).child("↑ ↓ / Ctrl+N P navigate   ↵ activate / fold   ← back"));
   }
 
