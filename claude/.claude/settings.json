@@ -1,15 +1,60 @@
 {
+  "env": {
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6"
+  },
+  "permissions": {
+    "allow": [
+      "Edit(*)",
+      "Write(*)",
+      "Bash(npm run *)",
+      "Bash(git *)",
+      "WebFetch(domain:*)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --remote-debugging-port=9222 --user-data-dir=*:*)"
+    ],
+    "deny": [
+      "Read(.env)",
+      "Read(./secrets/**)",
+      "Bash(curl *)"
+    ],
+    "ask": [
+      "Bash(rm *)",
+      "Bash(git push *)"
+    ],
+    "defaultMode": "auto"
+  },
   "hooks": {
-    "SessionStart": [
+    "PostToolUse": [
       {
+        "matcher": "Edit|Write",
         "hooks": [
           {
-            "command": "bash '/Users/sergi.ferriz/.claude/hooks/herdr-agent-state.sh' session",
-            "timeout": 10,
-            "type": "command"
+            "type": "command",
+            "command": "~/.claude/hooks/golangci-lint.sh"
           }
-        ],
-        "matcher": "*"
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "rtk hook claude"
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash '/Users/sergi.ferriz/.claude/hooks/herdr-agent-state.sh' session",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "UserPromptSubmit": [
@@ -23,5 +68,49 @@
         ]
       }
     ]
-  }
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/statusline.sh"
+  },
+  "enabledPlugins": {
+    "engineering@typeform": true,
+    "lua-lsp@claude-plugins-official": true,
+    "gopls-lsp@claude-plugins-official": true,
+    "typescript-lsp@claude-plugins-official": true,
+    "vault@vault": true,
+    "guided-review@mumpo-plugins": true
+  },
+  "extraKnownMarketplaces": {
+    "typeform": {
+      "source": {
+        "source": "github",
+        "repo": "Typeform/claude-skills"
+      }
+    },
+    "vault": {
+      "source": {
+        "source": "directory",
+        "path": "/Users/sergi.ferriz/dev/mumpo/vault"
+      }
+    },
+    "caveman": {
+      "source": {
+        "source": "github",
+        "repo": "JuliusBrussee/caveman"
+      }
+    },
+    "mumpo-plugins": {
+      "source": {
+        "source": "github",
+        "repo": "mumpo/guided-review-skill"
+      }
+    }
+  },
+  "effortLevel": "high",
+  "tui": "fullscreen",
+  "theme": "light-daltonized",
+  "editorMode": "vim",
+  "preferredNotifChannel": "ghostty",
+  "skipAutoPermissionPrompt": true
 }

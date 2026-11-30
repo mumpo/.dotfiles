@@ -10,7 +10,7 @@
 Is it about finding FILES? use 'fd' 
 Is it about finding TEXT/strings? use 'rg' 
 Is it about finding CODE STRUCTURE? use 'ast-grep'
-Is it about interacting with JSON? use 'jq' 
+Is it about interacting with JSON? use 'jq'
 
 ## Project to-do lists (Herdr)
 
@@ -32,3 +32,23 @@ automatic writes to the repository's TODO.md (off by default).
 Keep tasks concise and do not modify task files during plan-only work. If
 `todo` is unavailable, use `python3 ~/.config/herdr-app/mods/todo/todo.py`
 with the same arguments when that file exists; otherwise continue the task.
+
+## Plans and long documents
+Inside Herdr (`$HC_TERMINAL_ID` is set), Markdown can be shown in its Markdown panel with
+`~/.config/herdr-app/mods/markdown/md-open`. Plans are hard to read in the terminal, so use it:
+
+- The content is already a file (the user asks to open it in the Markdown viewer, or you just wrote one
+  in the project): `md-open <path>`. It opens the file where it is; never copy it anywhere.
+- There is no file yet, and you are presenting a plan, spec, review or other long structured text (including
+  before ExitPlanMode), or the user asks you to write what you produce as Markdown: write it to a
+  temporary file, never into the project:
+
+      ~/.config/herdr-app/mods/markdown/md-open - <short-name> <<'EOF'
+      # Plan: ...
+      EOF
+
+  It lands in `/tmp/herdr-plans/<short-name>.md` and opens. Re-run with the same name to update it.
+
+Then keep the chat message to a short summary and a pointer to the panel instead of repeating the content.
+
+@RTK.md
