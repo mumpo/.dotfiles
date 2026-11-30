@@ -43,17 +43,9 @@ brew "id3v2"
 brew "mp4v2"
 # Python package manager (faster than pipx)
 brew "uv"
-<<<<<<< Updated upstream
 # Herdr To do storage and Claude prompt hook
 brew "python"
 brew "jq"
-# Helm CLI
-brew "helm"
-||||||| Stash base
-# Helm CLI
-brew "helm"
-=======
->>>>>>> Stashed changes
 # Alternative to docker desktop for macOS
 brew "colima"
 # Go debugger
@@ -86,6 +78,7 @@ brew "cormacrelf/tap/dark-notify"
 
 cask "font-fira-code-nerd-font"
 cask "font-inter"
+cask "font-fira-sans"
 cask "ghostty"
 cask "gimp"
 cask "kitty"
