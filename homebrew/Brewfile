@@ -29,18 +29,10 @@ brew "gh"
 brew "tmux"
 # Resource monitor
 brew "btop"
-# Kubernetes CLI
-brew "kubectl"
-# Kubernetes TUI
-brew "k9s"
-# Switch k8s context and namespace easily
-brew "kubectx"
 # Postgres
 brew "postgresql"
 # Video tools
 brew "ffmpeg"
-# Docker credentials helper (for ECR)
-brew "docker-credential-helper-ecr"
 # Tree-sitter CLI (for nvim)
 brew "tree-sitter-cli"
 # Structural search of code
@@ -51,11 +43,17 @@ brew "id3v2"
 brew "mp4v2"
 # Python package manager (faster than pipx)
 brew "uv"
+<<<<<<< Updated upstream
 # Herdr To do storage and Claude prompt hook
 brew "python"
 brew "jq"
 # Helm CLI
 brew "helm"
+||||||| Stash base
+# Helm CLI
+brew "helm"
+=======
+>>>>>>> Stashed changes
 # Alternative to docker desktop for macOS
 brew "colima"
 # Go debugger
@@ -105,15 +103,6 @@ cask "vlc"
 cask "claude-code"
 # MacOS better launcher
 cask "raycast"
-
-if ENV["HOMEBREW_INSTALL_WORK_DEPENDENCIES"] == "true"
-  # Database access gatekeeper
-  tap "hoophq/brew", "https://github.com/hoophq/brew.git"
-  brew "hoophq/brew/hoop"
-
-  # Alternative to Docker desktop
-  cask "rancher"
-end
 
 if ENV["HOMEBREW_INSTALL_PERSONAL_DEPENDENCIES"] == "true"
   # Subsonic music player, electron based
