@@ -59,6 +59,7 @@
     "ctrl-8": "space.select:8",
     "ctrl-9": "space.select:9",
     "cmd-o": "mod.open:project-picker",
+    "cmd-shift-o": "mod.open:project-clone",
     "cmd-x": "pane.close",
     "cmd-shift-x": "space.close",
     "cmd-shift-r": "mod.open:prs",
