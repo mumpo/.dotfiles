@@ -21,6 +21,7 @@ echo "Installing uv tools..."
 
 # Github CLI extensions
 gh extension install dlvhdr/gh-dash
+gh extension install github/gh-stack
 
 # Start skhd
 skhd --start-service
