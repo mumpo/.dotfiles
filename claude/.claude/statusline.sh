@@ -60,7 +60,7 @@ if [ "$(echo "$COST > 0" | bc -l 2>/dev/null)" = "1" ]; then
 fi
 
 if [ -n "$monthly_used" ] && [ -n "$monthly_limit" ]; then
-  OUT="$OUT [\$$(awk "BEGIN {printf \"%.2f\", $monthly_used/100}")/\$$(awk "BEGIN {printf \"%.0f\", $monthly_limit/100}")]"
+  OUT="$OUT (\$$(awk "BEGIN {printf \"%.2f\", $monthly_used/100}")/\$$(awk "BEGIN {printf \"%.0f\", $monthly_limit/100}"))"
 fi
 
 if [ "$DURATION_MS" -gt 0 ] 2>/dev/null; then
