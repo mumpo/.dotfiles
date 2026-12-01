@@ -4,12 +4,13 @@
   },
   "permissions": {
     "allow": [
-      "Edit(*)",
-      "Write(*)",
-      "Bash(npm run *)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --remote-debugging-port=9222 --user-data-dir=*:*)",
+      "Bash(NS=* */skills/proof/scripts/get-jwt.sh*)",
       "Bash(git *)",
+      "Bash(npm run *)",
+      "Edit(*)",
       "WebFetch(domain:*)",
-      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --remote-debugging-port=9222 --user-data-dir=*:*)"
+      "Write(*)"
     ],
     "deny": [
       "Read(.env)",
