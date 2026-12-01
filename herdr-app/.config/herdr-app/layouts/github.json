@@ -66,6 +66,16 @@
           ]
         },
         {
+          "id": "usage",
+          "type": "block",
+          "size": {
+            "px": 0
+          },
+          "content": {
+            "mod": "claude-usage"
+          }
+        },
+        {
           "id": "sidebar-footer",
           "type": "block",
           "content": {
