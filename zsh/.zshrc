@@ -88,9 +88,6 @@ function prefix_date() {
   echo "Prefix added to $count file(s)."
 }
 
-# Rancher-desktop config
-export PATH="$HOME/.rd/bin:$PATH"
-
 
 # Necessary for uv tools
 export PATH="/Users/sergi.ferriz/.local/bin:$PATH"
@@ -135,13 +132,9 @@ export STARSHIP_CONFIG=$HOME/.config/starship/starship.toml
 # k9s
 export K9S_CONFIG_DIR=$HOME/.config/k9s
 
-# Podman
-# Needs some testing first
-# export DOCKER_HOST=unix://$(podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}')
-
-# Colima -- disabled for now while testing rancher
+# Docker runtime: colima by default, overridden by ~/.zshrc_work on the work machine
 export TESTCONTAINERS_DOCKER_SOCKET_OVERRIDE=/var/run/docker.sock
-# export DOCKER_HOST=unix:///Users/sergi.ferriz/.config/colima/default/docker.sock
+export DOCKER_HOST=unix://$HOME/.config/colima/default/docker.sock
 
 export XDG_CONFIG_HOME="$HOME/.config"
 
@@ -176,3 +169,5 @@ export PUPPETEER_EXECUTABLE_PATH="/Applications/Google Chrome.app/Contents/MacOS
 for _f in ${HOME}/.config/herdr/plugins/github/herdr-automatic-rename-*/shell/hook.zsh(N); do
   source $_f; break
 done
+
+[[ -r "$HOME/.zshrc_work" ]] && source "$HOME/.zshrc_work"
