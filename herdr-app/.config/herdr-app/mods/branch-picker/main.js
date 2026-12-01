@@ -5,6 +5,14 @@ import { repository } from "./git.js";
 import { ordered, recentRefs, remember, trackingName, score } from "./model.js";
 
 const STORE = "branch-picker.repositories";
+// space id -> { kind: "pull" | "push", at } of a sync in flight; the spaces sidebar bounces its ↓/↑ count meanwhile.
+const SYNCING = "branch-picker.syncing";
+const SYNCS = new Set(["pull", "push"]);
+function markSyncing(space, activity, on) {
+  if (!space || !SYNCS.has(activity)) return;
+  const { [space]: _, ...rest } = shared(SYNCING) || {};
+  setShared(SYNCING, on ? { ...rest, [space]: { kind: activity, at: Date.now() } } : rest);
+}
 const GROUPS = [["Recent", null], ["Local", "local"], ["Remote", "remote"], ["Tags", "tag"]];
 const icon = (name, size = 14) => svg(`mods/branch-picker/${name}.svg`).size(size).flex_none();
 const PROGRESS = {
@@ -208,10 +216,12 @@ export default class BranchPicker extends View {
     this.pending = activity;
     this.error = "";
     const generation = this.generation, key = this.data.key, target = this.target;
+    markSyncing(target?.space, activity, true);
     this.cx.notify();
     this.cx.spawn(async cx => {
       try {
         await task();
+        markSyncing(target?.space, activity, false);
         await this.syncLabel(target);
         if (rememberBranch) {
           const old = (shared(STORE) || {})[key] || {};
@@ -226,6 +236,7 @@ export default class BranchPicker extends View {
         }
         if (after) after(target);
       } catch (e) {
+        markSyncing(target?.space, activity, false);
         this.busy = false;
         this.pending = null;
         if (generation === this.generation && this.open) this.error = String(e.message || e);

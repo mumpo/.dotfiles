@@ -374,10 +374,15 @@ export default class Spaces extends View {
   }
 
   // Ahead/behind counts, at the right of the name's line.
-  gitTail(g, t) {
+  gitTail(g, t, syncing) {
     return h_flex().flex_none().gap(5).items_center().text_size(11.5)
-      .when(g.ahead > 0, (el) => el.child(div().text_color(t.ansi2).child(`\u2191${g.ahead}`)))
-      .when(g.behind > 0, (el) => el.child(div().text_color(t.ansi1).child(`\u2193${g.behind}`)));
+      .when(g.ahead > 0, (el) => el.child(div().id(`ahead-${syncing === "push" ? "on" : "off"}`).relative().text_color(t.ansi2)
+        .when(syncing === "push", (d) => d.loop("top", { from: -2, to: 2, period: 600 }))
+        .child(`\u2191${g.ahead}`)))
+      // While the branch mod pulls or pushes this space, bounce that count like its footer arrow does.
+      .when(g.behind > 0, (el) => el.child(div().id(`behind-${syncing === "pull" ? "on" : "off"}`).relative().text_color(t.ansi1)
+        .when(syncing === "pull", (d) => d.loop("top", { from: -2, to: 2, period: 600 }))
+        .child(`\u2193${g.behind}`)));
   }
 
   // A space's row with its tabs beneath it, joined by tree lines. Settled tabs
@@ -428,6 +433,9 @@ export default class Spaces extends View {
     const fromIndex = this.pressed === null ? -1 : spaces().findIndex(s => s.id === this.pressed);
     // Nested under its main checkout, or a linked worktree whose main one isn't open.
     const worktree = Boolean(tree || g?.linked);
+    // Ignore a marker a crashed pull/push left behind
+    const sync = (shared("branch-picker.syncing") || {})[w.id];
+    const syncing = sync && Date.now() - sync.at < 600000 ? sync.kind : null;
     const fill = on ? MARK.selected[settings().dark ? "dark" : "light"] : MARK.idle;
     return v_flex()
       .relative()
@@ -480,7 +488,7 @@ export default class Spaces extends View {
               // A worktree is named by its repo, after a tree icon; the branch line says which one.
               .when(worktree, (el) => el.child(div().flex_none().text_size(14).text_color(t.dim).font_family(settings().font_family ?? "JetBrainsMono Nerd Font").child("\u{F0E69}")))
               .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(worktree ? g.name : w.name))
-              .when(Boolean(g), (el) => el.child(this.gitTail(g, t))))
+              .when(Boolean(g), (el) => el.child(this.gitTail(g, t, syncing))))
             // The branch, in every git space (main ones too), under the name.
             .when(Boolean(g), (el) => el.child(div().min_w(0).mt(-2).truncate().text_size(11).text_color(t.dim).tooltip(g.branch).child(g.branch)))),
       );
