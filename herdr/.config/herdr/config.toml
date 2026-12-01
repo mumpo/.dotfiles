@@ -28,6 +28,7 @@ peach = "#cb2431"
 prefix = "ctrl+a"
 settings = ""
 rename_tab = "prefix+,"
+workspace_picker = "prefix+s"
 switch_workspace = "prefix+ctrl+1..9"
 
 [[keys.command]]

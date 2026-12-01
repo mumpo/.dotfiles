@@ -5,7 +5,7 @@ import { PanelFocus } from "./panel-focus.js";
 // formatted, following the file while an agent writes it. A pane on another
 // machine lists and reads that machine's files. Links: http(s) and mailto open
 // in the browser, a link to another .md opens here.
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextView, ScrollHandle } from "gpui-base";
 import { spaces, panes, focused, exec, readTextFile, watchFolder, appHome, home, theme, settings } from "herdr";
 
@@ -74,6 +74,29 @@ function frontmatter(text) {
   return { fields: fields.filter((f) => f.items?.length || f.value), body: text.slice(m[0].length) };
 }
 
+// ```mermaid fences are drawn by mmdc (mermaid-cli) into PNGs under data/; the
+// Markdown around them stays a TextView each.
+const MERMAID = /^```mermaid[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```[^\S\r\n]*$/gm;
+const MERMAID_DIR = "data/markdown-mermaid";
+
+function hash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+// Text -> [{ md } | { mermaid }] in order.
+function segments(text) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(MERMAID)) {
+    out.push({ md: text.slice(last, m.index) }, { mermaid: m[1] });
+    last = m.index + m[0].length;
+  }
+  out.push({ md: text.slice(last) });
+  return out.filter((x) => x.mermaid !== undefined || x.md.trim());
+}
+
 const dirname = (p) => p.replace(/\/[^/]*$/, "") || "/";
 const basename = (p) => p.replace(/^.*\//, "");
 function resolve(base, rel) {
@@ -97,11 +120,42 @@ export default class Markdown extends View {
     this.saved = new Map();
     this.remembered = JSON.parse(localStorage.getItem("files") ?? "{}");
     this.sid = undefined;
+    this.diagrams = new Map(); // key -> { state: "busy" | "ok" | "error", rel, w, h, error }
     this.swap();
     this.load(cx);
     this.watchInbox(cx);
     cx.timer.every(500, (cx) => { this.swap(); this.load(cx); });
     cx.timer.every(2000, (cx) => this.tick(cx));
+  }
+
+  // The diagram for `source`, started on first sight: { state, ... }.
+  diagram(source, cx) {
+    const dark = settings().dark;
+    const key = hash(`${dark ? "d" : "l"}\n${source}`);
+    let d = this.diagrams.get(key);
+    if (d) return d;
+    d = { state: "busy" };
+    this.diagrams.set(key, d);
+    const dir = `${appHome()}/${MERMAID_DIR}`;
+    // herdr's PATH lacks the mise shims mmdc (a node script) needs, and the Chrome puppeteer drives.
+    const script = `export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH"; export PUPPETEER_EXECUTABLE_PATH="\${PUPPETEER_EXECUTABLE_PATH:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"; mkdir -p "$1" && printf '%s' "$3" > "$1/$2.mmd" && mmdc -q -i "$1/$2.mmd" -o "$1/$2.png" -b transparent -t "$4" -s 2 && sips -g pixelWidth -g pixelHeight "$1/$2.png"`;
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("sh", ["-c", script, "mermaid", dir, key, source, dark ? "dark" : "default"], { cwd: home(), timeout: 60000 });
+        const w = /pixelWidth: (\d+)/.exec(r.stdout), h = /pixelHeight: (\d+)/.exec(r.stdout);
+        if (r.code !== 0 || !w || !h) throw new Error((r.stderr || r.stdout || "mmdc failed").trim());
+        Object.assign(d, { state: "ok", rel: `${MERMAID_DIR}/${key}.png`, w: Number(w[1]) / 2, h: Number(h[1]) / 2 });
+      } catch (e) { Object.assign(d, { state: "error", error: String(e?.message ?? e) }); }
+      cx.notify();
+    });
+    return d;
+  }
+
+  mermaid(source, t, cx) {
+    const d = this.diagram(source, cx);
+    if (d.state === "ok") return div().flex_none().my(8).child(image(d.rel).w(d.w).h(d.h));
+    const note = d.state === "busy" ? "Rendering diagram…" : `Mermaid: ${d.error}`;
+    return div().my(8).p(10).rounded(6).bg(t.raised).border_1().border_color(t.border).text_size(12).text_color(d.state === "busy" ? t.dim : t.ansi1).child(note);
   }
 
   // Pure field swap, safe in render: this.file, files, ... are the active space's.
@@ -214,8 +268,10 @@ export default class Markdown extends View {
   // separator, then the formatted Markdown.
   document(f, t, cx) {
     const fm = frontmatter(f.text);
-    const md = (text) => TextView.markdown(`md-${f.path}`, text).selectable(true).on_link_click((url, cx) => this.link(url, cx));
-    if (!fm || fm.fields.length === 0) return [md(fm ? fm.body : f.text)];
+    const md = (text) => segments(text).map((seg, i) => seg.mermaid !== undefined
+      ? this.mermaid(seg.mermaid, t, cx)
+      : TextView.markdown(`md-${f.path}-${i}`, seg.md).selectable(true).on_link_click((url, cx) => this.link(url, cx)));
+    if (!fm || fm.fields.length === 0) return md(fm ? fm.body : f.text);
     const title = fm.fields.find((x) => x.key === "title" || x.key === "name");
     const description = fm.fields.find((x) => x.key === "description" && x.value);
     const rest = fm.fields.filter((x) => x !== title && x !== description);
@@ -230,7 +286,7 @@ export default class Markdown extends View {
             ? h_flex().flex_1().min_w(0).flex_wrap().gap(5).children(x.items.map(chip))
             : div().flex_1().min_w(0).text_size(12.5).text_color(t.foreground).child(x.value))))));
     const out = [card, div().h(1).flex_none().my(14).bg(t.border)];
-    if (fm.body.trim()) out.push(md(fm.body));
+    if (fm.body.trim()) out.push(...md(fm.body));
     return out;
   }
 
