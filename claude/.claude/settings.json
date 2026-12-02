@@ -21,6 +21,9 @@
       "Bash(rm *)",
       "Bash(git push *)"
     ],
+    "additionalDirectories": [
+      "/Users/sergi.ferriz/.cache/proof-work"
+    ],
     "defaultMode": "auto"
   },
   "hooks": {
