@@ -46,6 +46,7 @@ herdr-app/.config/herdr-app/telemetry/
 herdr-app/.config/herdr-app/frame/
 herdr-app/.config/herdr-app/icons/
 herdr-app/.config/herdr-app/AGENTS.md
+herdr-app/.config/herdr-app/update-notes-cache.md
 herdr-app/.config/herdr-app/*.d.ts
 herdr-app/.config/herdr-app/*.corrupt-*
 herdr-app/.config/herdr-app/*.reset-*
