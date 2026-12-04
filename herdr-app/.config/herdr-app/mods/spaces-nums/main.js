@@ -25,6 +25,9 @@ function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
+// space id -> { at } of a worktree removal in flight (space-close mod): the number turns into a bouncing trash can.
+const removing = (id) => { const r = (shared("space-close.removing") || {})[id]; return Boolean(r && Date.now() - r.at < 600000); };
+const trash = (size) => div().relative().flex_none().loop("top", { from: -2, to: 2, period: 600 }).child(svg("mods/spaces-nums/trash.svg").size(size));
 const RAIL_CELL = 32;
 const railCell = (el) => h_flex().flex_none().justify_center().child(el);
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
@@ -482,7 +485,7 @@ export default class Spaces extends View {
         h_flex()
           .gap(9)
           .items_center()
-          .child(h_flex().size(24).flex_none().rounded(12).bg(fill).items_center().justify_center().text_size(12).font_bold().text_color("#ffffff").child(String(i + 1)))
+          .child(h_flex().size(24).flex_none().rounded(12).bg(fill).items_center().justify_center().text_size(12).font_bold().text_color("#ffffff").child(removing(w.id) ? trash(14) : String(i + 1)))
           .child(v_flex().flex_1().min_w(0)
             .child(h_flex().gap(6).items_center()
               // A worktree is named by its repo, after a tree icon; the branch line says which one.
@@ -506,7 +509,7 @@ export default class Spaces extends View {
       .when(w.active, (el) => el.bg(t.selected))
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
-      .child(div().text_color(w.active ? t.foreground : t.muted).child(String(i + 1)))
+      .child(div().text_color(w.active ? t.foreground : t.muted).child(removing(w.id) ? trash(13) : String(i + 1)))
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 

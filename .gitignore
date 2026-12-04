@@ -62,6 +62,8 @@ herdr-app/.config/herdr-app/themes/*
 !herdr-app/.config/herdr-app/mods/github-agents/
 !herdr-app/.config/herdr-app/mods/github-files/
 !herdr-app/.config/herdr-app/mods/claude-usage/
+!herdr-app/.config/herdr-app/mods/space-close/
+herdr-app/.config/herdr-app/mods/space-close/gpui-kit.d.ts
 herdr-app/.config/herdr-app/mods/claude-usage/gpui-kit.d.ts
 # Local overrides for the installed gitview plugin.
 !herdr-app/.config/herdr-app/mods/gitview/

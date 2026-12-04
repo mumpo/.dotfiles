@@ -1,0 +1,1 @@
+{ "place": "none", "title": "Close space", "overlay": { "kind": "dialog", "modal": true, "width": 460, "height": 170 } }
