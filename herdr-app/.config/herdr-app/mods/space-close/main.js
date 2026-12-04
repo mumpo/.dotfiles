@@ -1,8 +1,7 @@
 // cmd-shift-x: closes the focused space. A space on a claude worktree
 // (<repo>/.claude/worktrees/<name>) asks whether to keep or remove the
-// worktree; removal is handed to the worktree dialog, which warns about
-// uncommitted/unpushed work and closes the space itself. Any other space is
-// closed as before (space.close, with its own confirmation).
+// worktree (see remove()). Any other space is confirmed by the same dialog
+// without the worktree choice.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -22,11 +21,13 @@ export default class SpaceClose extends View {
     this.cx = cx;
     this.handle = cx.focus_handle();
     this.space = spaces().find((s) => s.id === focused()?.space) ?? spaces().find((s) => s.active);
-    if (!this.space || !CLAUDE_WORKTREE.test(place(this.space))) {
+    if (!this.space) {
       if (props()?.overlay) closeOverlay(props().overlay);
-      run("space.close", this.space ? { id: this.space.id } : {});
+      run("space.close", {});
       return;
     }
+    // Any other space gets the same dialog without the worktree choice.
+    this.plain = !CLAUDE_WORKTREE.test(place(this.space));
     this.handle.focus();
   }
 
@@ -95,17 +96,17 @@ export default class SpaceClose extends View {
       .on_key_down((e, cx) => {
         if (this.busy) {} // Esc and the rest wait until the removal is done
         else if (e.key === "enter") this.keep();
-        else if (e.key === "r") this.remove();
+        else if (e.key === "r" && !this.plain) this.remove();
         else if (e.key === "escape") closeOverlay(props().overlay);
         else return;
         cx.stop_propagation();
       })
       .size_full().min_h(0).p(18).gap(12).rounded(8).bg(t.popover).text_size(13)
-      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child("Close space on a Claude worktree?")).child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(div().flex_1().min_h(0).text_color(t.muted).child(this.busy ? "Removing the worktree…" : `Keep or remove the worktree of "${this.space.name}"?`))
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().text_color(t.foreground).child(this.plain ? "Close space?" : "Close space on a Claude worktree?")).child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(div().flex_1().min_h(0).text_color(t.muted).child(this.busy ? "Removing the worktree…" : this.plain ? `Close "${this.space.name}"?` : `Keep or remove the worktree of "${this.space.name}"?`))
       .when(!this.busy, (el) => el.child(h_flex().justify_end().gap(8).text_size(12)
         .child(button("cancel", "Cancel", "Esc", false, () => closeOverlay(props().overlay)))
-        .child(button("remove", "Remove worktree", "r", false, () => this.remove()))
-        .child(button("keep", "Keep worktree", "↵", true, () => this.keep()))));
+        .when(!this.plain, (el) => el.child(button("remove", "Remove worktree", "r", false, () => this.remove())))
+        .child(button("keep", this.plain ? "Close space" : "Keep worktree", "↵", true, () => this.keep()))));
   }
 }
