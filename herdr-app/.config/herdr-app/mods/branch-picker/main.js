@@ -433,7 +433,8 @@ export default class BranchPicker extends View {
     return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine || "This computer"))
       .child(Popover.new("branch-picker-popover").open(this.open).anchor("bottom_left")
-        .on_open_change(open => this.change(open))
+        // A running pull/push/etc. must not be dismissed by the host (focus shifts from the toast or shared-state redraws); Esc and × still close.
+        .on_open_change(open => { if (!open && this.busy) return; this.change(open); })
         .trigger(div().id("branch-picker-trigger").px(5).py(3).rounded(4).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).child(label("branch", branchLabel)))
         .content(this.picker()))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
