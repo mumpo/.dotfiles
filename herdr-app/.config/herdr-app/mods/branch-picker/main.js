@@ -335,6 +335,7 @@ export default class BranchPicker extends View {
 
   accept(cx) {
     if (!this.open) return;
+    this.dismissing = false;
     cx.stop_propagation();
     if (this.screen?.type === "form") this.submit();
     else this.activate(this.rows()[this.at]);
@@ -434,7 +435,17 @@ export default class BranchPicker extends View {
       .child(label(space?.machine ? "server" : "monitor", space?.machine || "This computer"))
       .child(Popover.new("branch-picker-popover").open(this.open).anchor("bottom_left")
         // A running pull/push/etc. must not be dismissed by the host (focus shifts from the toast or shared-state redraws); Esc and × still close.
-        .on_open_change(open => { if (!open && this.busy) return; this.change(open); })
+        // Enter can make the host dismiss before our binding has run (busy not set yet), so a host close waits a tick and accept() cancels it.
+        .on_open_change((open, cx) => {
+          if (open) return this.change(true);
+          if (this.busy) return;
+          this.dismissing = true;
+          cx.spawn(async () => {
+            await Promise.resolve();
+            if (this.dismissing && !this.busy) this.change(false);
+            this.dismissing = false;
+          });
+        })
         .trigger(div().id("branch-picker-trigger").px(5).py(3).rounded(4).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground)).child(label("branch", branchLabel)))
         .content(this.picker()))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
