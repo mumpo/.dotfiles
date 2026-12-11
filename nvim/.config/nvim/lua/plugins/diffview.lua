@@ -41,7 +41,7 @@ return {
               return
             end
             local pr_number = prs[1].number
-            vim.cmd("Octo pr edit " .. pr_number)
+            vim.fn.jobstart({ "gh", "pr", "view", tostring(pr_number), "--web" }, { detach = true })
             return
           end
         else
