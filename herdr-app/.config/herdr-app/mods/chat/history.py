@@ -1,7 +1,6 @@
 """Read native CLI histories without changing the agents' files."""
 import json
 import os
-import re
 import sqlite3
 from pathlib import Path
 
@@ -21,23 +20,24 @@ def records(path):
         return
 
 
-def native_files(cwd):
+def all_native_files():
+    """Every session of every folder, with the folder each ran in (codex: from its thread row)."""
     databases = sorted(CODEX.glob("state_*.sqlite"), reverse=True)
     if databases:
         db = sqlite3.connect(databases[0].as_uri() + "?mode=ro", uri=True)
         try:
-            for sid, path, title in db.execute(
-                "SELECT id,rollout_path,title FROM threads WHERE cwd=? AND archived=0 ORDER BY updated_at DESC", (cwd,)
+            for sid, path, title, cwd in db.execute(
+                "SELECT id,rollout_path,title,cwd FROM threads WHERE archived=0 ORDER BY updated_at DESC"
             ):
-                yield "codex", sid, Path(path), title
+                yield "codex", sid, Path(path), title, cwd
         finally:
             db.close()
-    directory = CLAUDE / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", cwd)
-    for path in directory.glob("*.jsonl"):
-        yield "claude", path.stem, path, ""
+    for path in (CLAUDE / "projects").glob("*/*.jsonl"):
+        yield "claude", path.stem, path, "", None
 
 
-def transcript(agent, path, cwd):
+def transcript(agent, path, cwd, info=None):
+    """Messages and title of a native transcript. `cwd=None` accepts any folder; `info` receives the one found."""
     messages = []
     title = ""
     turn = session = None
@@ -54,7 +54,9 @@ def transcript(agent, path, cwd):
             role = "user" if data["type"] == "user_message" else "assistant"
             body = data.get("message", "")
         else:
-            if entry.get("cwd") and os.path.realpath(entry["cwd"]) != cwd:
+            if info is not None and entry.get("cwd"):
+                info.setdefault("cwd", entry["cwd"])
+            if cwd is not None and entry.get("cwd") and os.path.realpath(entry["cwd"]) != cwd:
                 return [], ""
             if kind == "custom-title":
                 title = entry.get("customTitle", "")

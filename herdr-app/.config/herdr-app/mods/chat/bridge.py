@@ -110,56 +110,95 @@ def assign(db, slot, chat):
     db.execute("INSERT OR REPLACE INTO tabs VALUES(?,?)", (slot, chat["id"]))
 
 
-def find(db, cwd, query, live_tabs=()):
+_projects = {}
+
+
+def project_of(cwd):
+    """(project, checkout) of a folder: the repo's main folder and "Main checkout" / the worktree's name."""
+    if cwd not in _projects:
+        name = os.path.basename(cwd.rstrip("/")) or cwd
+        project, checkout = cwd, None
+        if os.path.isdir(cwd):
+            out = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+                                 cwd=cwd, capture_output=True, text=True)
+            lines = out.stdout.split("\n")
+            if out.returncode == 0 and len(lines) >= 2:
+                git_dir, common = lines[0], lines[1]
+                project = os.path.dirname(common) if os.path.basename(common) == ".git" else common
+                checkout = "Main checkout" if git_dir == common else name
+        else:
+            checkout = name
+        _projects[cwd] = (project, checkout)
+    return _projects[cwd]
+
+
+def summary(agent, messages, **extra):
+    users = [m["text"] for m in messages if m["role"] == "user"]
+    replies = [m["text"] for m in messages if m["role"] == "assistant"]
+    squash = lambda text: " ".join(text.split())
+    return dict(agent=agent, title=squash(users[0])[:200] if users else "", last=squash(replies[-1])[:400] if replies else "",
+                count=len(messages), **extra)
+
+
+def sessions(db, cwd, scope, query, live_tabs=()):
+    """Resumable conversations for the history modal: this project's, or every project's."""
     active = {r[0] for r in db.execute("SELECT chat FROM tabs")}
     active.update(key for key, tab in db.execute("SELECT chat,tab FROM bindings JOIN hosts USING(slot)")
                   if tab in live_tabs)
+    here = project_of(cwd)[0]
     native = set()
     rows = []
-    def add(key, agent, title, messages):
-        if key in active or not messages:
+    def add(key, row, body):
+        if not row["count"] or (query and query not in body):
             return
-        if query in title.lower() or any(query in m["text"].lower() for m in messages):
-            rows.append(dict(id=key, agent=agent, title=title))
-    for key, raw in db.execute("SELECT id,data FROM chats WHERE cwd=? ORDER BY updated DESC", (cwd,)):
+        project, checkout = project_of(row["cwd"])
+        if scope == "project" and project != here:
+            return
+        rows.append(dict(row, id=key, project=os.path.basename(project.rstrip("/")) or project, checkout=checkout))
+    for key, raw, updated in db.execute("SELECT id,data,updated FROM chats").fetchall():
         c = json.loads(raw)
-        native.update([c["native"], *c.get("previousNative", [])])
-        add(key, c["agent"], c["title"], c["messages"])
-    for agent, sid, path, title in history.native_files(cwd):
+        native.update(filter(None, [c["native"], *c.get("previousNative", [])]))
+        if key not in active and c["messages"]:
+            body = "\n".join([c["title"], *(m["text"] for m in c["messages"])]).lower()
+            add(key, summary(c["agent"], c["messages"], cwd=c["cwd"], updated=updated), body)
+    for agent, sid, path, title, row_cwd in history.all_native_files():
         if sid in native:
             continue
         try:
             stamp = path.stat().st_mtime_ns
         except OSError:
             continue
-        row = db.execute("SELECT title,body FROM search_cache WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
-        if row is None:
-            msgs, label = history.transcript(agent, path, cwd)
-            row = (label or title or (msgs[0]["text"][:52] if msgs else ""),
-                   "\n".join(m["text"].lower() for m in msgs))
+        row = db.execute("SELECT data FROM sessions_cache WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+        if row:
+            data = json.loads(row[0])
+        else:
+            info = {}
+            msgs, _ = history.transcript(agent, path, None, info)
+            data = dict(summary(agent, msgs, cwd=row_cwd or info.get("cwd") or cwd, updated=stamp / 1e9),
+                        body="\n".join(m["text"] for m in msgs).lower())
             with db:
-                db.execute("INSERT OR REPLACE INTO search_cache VALUES(?,?,?,?)", (str(path), stamp, *row))
-        if row[1] and (query in row[0].lower() or query in row[1]):
-            rows.append(dict(id=agent + ":" + sid, agent=agent, title=row[0]))
-    return rows
+                db.execute("INSERT OR REPLACE INTO sessions_cache VALUES(?,?,?)", (str(path), stamp, json.dumps(data)))
+        add(agent + ":" + sid, data, data["body"] if query else "")
+    rows.sort(key=lambda r: r["updated"], reverse=True)
+    return rows[:300]
 
 
 def import_chat(db, cwd, key):
+    """The chat to resume; a conversation from another folder moves this tab there (`chat["cwd"]`)."""
     if ":" not in key:
-        chat = read(db, key)
-        if chat["cwd"] != cwd:
-            raise ValueError("This chat belongs to another folder.")
-        return chat
+        return read(db, key)
     agent_name, session = key.split(":", 1)
-    for (raw,) in db.execute("SELECT data FROM chats WHERE cwd=?", (cwd,)):
+    for (raw,) in db.execute("SELECT data FROM chats"):
         existing = json.loads(raw)
         if existing["agent"] == agent_name and existing["native"] == session:
             return existing
-    for agent, sid, path, title in history.native_files(cwd):
+    for agent, sid, path, title, row_cwd in history.all_native_files():
         if key == agent + ":" + sid:
-            msgs, label = history.transcript(agent, path, cwd)
+            info = {}
+            msgs, label = history.transcript(agent, path, None, info)
             if msgs:
-                chat = fresh(cwd, agent)
+                where = row_cwd or info.get("cwd") or cwd
+                chat = fresh(where if os.path.isdir(where) else cwd, agent)
                 chat.update(native=sid, messages=msgs, title=label or title or msgs[0]["text"][:52])
                 return chat
     raise ValueError("The native transcript is no longer available.")
@@ -253,7 +292,7 @@ def dispatch(db, action, p):
         result = subprocess.run(["rg","--files","--hidden","-g","!.git","--null"], cwd=cwd,
                                 capture_output=True, check=False)
         return [s for s in os.fsdecode(result.stdout).split("\0") if s and p["query"].lower() in s.lower()][:12]
-    if action == "search" and p.get("liveTabs"):
+    if action == "sessions" and p.get("liveTabs"):
         # Recover leases after an unclean app exit, including previously hidden tabs.
         with transaction(db):
             for slot, key, tab in db.execute("SELECT tabs.slot,chat,tab FROM tabs JOIN hosts USING(slot)").fetchall():
@@ -262,8 +301,10 @@ def dispatch(db, action, p):
                     stop(stale)
                     save(db, stale)
                     db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
-    if action == "search":
-        return find(db, cwd, p["query"].strip().lower(), p.get("liveTabs", ()))
+    if action == "sessions":
+        return sessions(db, cwd, p.get("scope", "project"), p.get("query", "").strip().lower(), p.get("liveTabs", ()))
+    if action == "sessions":
+        return sessions(db, cwd, p.get("scope", "project"), p.get("query", "").strip().lower(), p.get("liveTabs", ()))
     slot = p["slot"]
     with transaction(db):
         row = db.execute("SELECT chat FROM tabs WHERE slot=?", (slot,)).fetchone()

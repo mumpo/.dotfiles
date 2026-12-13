@@ -39,6 +39,21 @@ function button(label, fn, id = label) {
 
 const OUTPUT_LINES = 14;
 
+const ago = seconds => {
+  const s = Math.max(0, Date.now() / 1000 - seconds);
+  for (const [unit, size] of [["d", 86400], ["h", 3600], ["m", 60]]) if (s >= size) return Math.floor(s / size) + unit + " ago";
+  return "just now";
+};
+const clip = (text, n) => text.length > n ? text.slice(0, n).trimEnd() + "…" : text;
+
+const BUILTIN_COMMANDS = {
+  resume: "Resume a previous conversation",
+  clear: "Clear the session and start a new one",
+  model: "Choose the model",
+  effort: "Set the reasoning effort",
+  permissions: "Change the permission mode",
+};
+
 const base = p => String(p || "").split("/").pop();
 const lineDiff = (old, new_) => [
   ...(old ? old.split("\n").map(l => "-" + l) : []), ...(new_ ? new_.split("\n").map(l => "+" + l) : [])];
@@ -93,6 +108,8 @@ function groupLabel(items) {
 
 export default class Chat extends View {
   init(_, cx) {
+    // Tab is a window-level "focus next" binding that fires before on_key_down, so it needs its own action.
+    cx.bind_keys([{keystroke: "tab", action: "chat.complete", context: "ChatComposer"}]);
     const p = props() || {};
     this.cwd = p.cwd || focused()?.cwd || home();
     this.space = p.space || focused()?.space;
@@ -116,6 +133,12 @@ export default class Chat extends View {
       this.decide(cx, !message, {message});
     });
     this.modelSearch.on("change", (_, cx) => cx.notify());
+    // /resume modal: this.sessions is null while closed.
+    this.sessions = null;
+    this.sessionSearch = InputState.new({placeholder: "Search sessions"});
+    this.sessionScroll = ScrollHandle.new();
+    this.sessionSearch.on("change", (_, cx) => this.loadSessions(cx, 140));
+    this.sessionSearch.on("submit", (_, cx) => this.openSession(cx));
     this.scroll = ScrollHandle.new();
     if (checking()) return;
     if (p.overlay) {
@@ -233,7 +256,7 @@ export default class Chat extends View {
     if (chat.title !== "Chat" && this.currentTitle() === "Chat") this.rename(chat.title);
   }
   async call(action, payload = {}) {
-    const liveTabs = ["search","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;
+    const liveTabs = ["sessions","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;
     const result = await exec("python3", ["-B", appHome() + "/mods/chat/bridge.py", action,
       JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, ...payload})]);
     if (result.code) throw new Error(result.stderr.trim() || action + " failed");
@@ -282,14 +305,13 @@ export default class Chat extends View {
     const version = this.suggestionVersion = (this.suggestionVersion || 0) + 1;
     this.menu = null; this.matches = []; this.choice = 0;
     const mention = value.match(/(?:^|\s)@([^\s]*)$/);
-    const history = /^\/resume(?:\s|$)/.test(value);
-    if (mention || history) {
-      const query = history ? value.slice(7).trim() : mention[1];
+    if (mention) {
+      const query = mention[1];
       cx.timer.after(140, cx => {
         if (version !== this.suggestionVersion) return;
-        this.call(history ? "search" : "files", {query}).then(rows => {
+        this.call("files", {query}).then(rows => {
           if (version !== this.suggestionVersion) return;
-          this.menu = history ? "history" : "files";
+          this.menu = "files";
           this.matches = rows;
           cx.notify();
         }).catch(e => { if (version === this.suggestionVersion) { this.error = String(e); cx.notify(); } });
@@ -301,9 +323,9 @@ export default class Chat extends View {
     cx.notify();
   }
   select(item, cx) {
-    if (this.menu === "history") return this.resume(item, false, cx);
     if (this.menu === "commands") {
       if (item === "clear") return this.clear(cx);
+      if (item === "resume") { this.input.set_value(""); this.menu = null; return this.openSessions(cx); }
       if (["model","effort","permissions"].includes(item)) {
         this.input.set_value("");
         this.menu = item === "permissions" ? "permission" : item;
@@ -338,9 +360,55 @@ export default class Chat extends View {
       const c = await this.call("resume", {id:item.id, confirmed});
       if (c.confirmation) { this.confirm = item; return; }
       this.restore(c);
+      if (c.cwd && c.cwd !== this.cwd) this.setCwd(c.cwd, cx);
       this.loadCatalog(cx);
       this.rename(c.title);
     });
+  }
+  openSessions(cx) {
+    this.menu = null; this.matches = [];
+    this.sessions = {scope: "project", rows: null, index: 0};
+    this.sessionSearch.set_value("");
+    this.sessionSearch.focus();
+    this.loadSessions(cx);
+  }
+  closeSessions(cx) {
+    this.sessions = null;
+    this.input.focus();
+    cx.notify();
+  }
+  setSessionScope(scope, cx) {
+    if (this.sessions.scope === scope) return;
+    this.sessions.scope = scope;
+    this.loadSessions(cx);
+    this.sessionSearch.focus();
+  }
+  loadSessions(cx, delay = 0) {
+    const version = this.sessionsVersion = (this.sessionsVersion || 0) + 1;
+    this.sessions.index = 0;
+    cx.notify();
+    cx.timer.after(delay, cx => {
+      if (version !== this.sessionsVersion || !this.sessions) return;
+      this.call("sessions", {scope: this.sessions.scope, query: this.sessionSearch.value()}).then(rows => {
+        if (version !== this.sessionsVersion || !this.sessions) return;
+        this.sessions.rows = rows;
+        cx.notify();
+      }).catch(e => { if (version === this.sessionsVersion) { this.error = String(e.message || e); this.closeSessions(cx); } });
+    });
+  }
+  openSession(cx) {
+    const row = this.sessions?.rows?.[this.sessions.index];
+    if (!row) return;
+    this.sessions = null;
+    this.input.focus();
+    this.resume(row, false, cx);
+  }
+  moveSession(step) {
+    const count = this.sessions?.rows?.length || 0;
+    if (!count) return;
+    this.sessions.index = (this.sessions.index + step + count) % count;
+    // The list interleaves project headings with rows; scroll to the row's child.
+    this.sessionScroll.scroll_to_item(this.sessionChildren?.[this.sessions.index] ?? 0);
   }
   // Answer the pending permission request: allow, allow for the session, or deny (with a message).
   decide(cx, allow, extra = {}) {
@@ -365,6 +433,14 @@ export default class Chat extends View {
       cx.stop_propagation();
       return;
     }
+    if (this.sessions) {
+      if (event.key === "escape") this.closeSessions(cx);
+      else if (event.key === "up" || event.key === "down") this.moveSession(event.key === "up" ? -1 : 1);
+      else return;
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
     if (event.key === "escape" && this.chat?.approval && !("allow" in this.chat.approval)) {
       this.decide(cx, false);
       cx.stop_propagation();
@@ -386,16 +462,27 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  // Fill in the highlighted command (the first match until arrowed) without running it.
+  complete(cx) {
+    if (this.sessions) {
+      this.setSessionScope(this.sessions.scope === "project" ? "all" : "project", cx);
+      return true;
+    }
+    const item = this.menu === "commands" ? this.choices()[this.choice || 0] : null;
+    if (item == null) return false;
+    const text = "/" + item + " ";
+    this.input.set_value(text);
+    this.input.set_selected_range({start: text.length, end: text.length});
+    this.suggest(cx);
+    return true;
+  }
+
   submit(cx) {
     if (!this.chat || this.busy || this.confirm) return;
     const value = this.input.value().trim();
     if (/^\/clear\s*$/.test(value)) return this.clear(cx);
-    if (/^\/resume(?:\s|$)/.test(value)) {
-      if (this.menu === "history" && this.matches.length) this.select(this.matches[this.choice] || this.matches[0], cx);
-      else this.suggest(cx);
-      return;
-    }
-    if (this.menu && this.menu !== "history") {
+    if (/^\/resume\s*$/.test(value)) return this.openSessions(cx);
+    if (this.menu) {
       const choices = this.choices();
       if (choices.length) {
         this.select(choices[this.choice || 0] || choices[0], cx);
@@ -425,6 +512,63 @@ export default class Chat extends View {
       case "permission": return MODES.map(m => m.key);
       default: return this.matches;
     }
+  }
+  // The /resume modal: Project | All, a search box and one card per conversation, grouped by project.
+  sessionsModal(t) {
+    const s = this.sessions;
+    const rows = s.rows || [];
+    const tab = (scope, label) => div().id("sessions-" + scope).flex_1().py(7).flex().justify_center().cursor_pointer().text_size(13)
+      .when(s.scope === scope, el => el.bg(t.raised)).hover(x => x.bg(t.hover))
+      .on_click((_, cx) => this.setSessionScope(scope, cx)).child(label);
+    const list = v_flex().id("sessions-list").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.sessionScroll);
+    this.sessionChildren = [];
+    let group = null, children = 0;
+    rows.forEach((row, i) => {
+      if (row.project !== group) {
+        group = row.project;
+        const count = rows.filter(r => r.project === group).length;
+        list.child(h_flex().px(16).py(9).gap(8).items_center().justify_between().bg(t.surface).border_b(1).border_color(t.border)
+          .child(div().text_size(13).font_semibold().child(group))
+          .child(div().px(8).rounded(10).border(1).border_color(t.border).text_size(12).text_color(t.muted).child(String(count))));
+        children++;
+      }
+      this.sessionChildren[i] = children++;
+      const meta = [row.agent === "claude" ? "Claude" : "Codex", row.count + " msgs", ago(row.updated), row.checkout].filter(Boolean);
+      list.child(v_flex().id("session-" + row.id).px(16).py(12).gap(4).cursor_pointer().border_b(1).border_color(t.border)
+        .when(i === s.index, el => el.bg(t.selected)).hover(x => x.bg(t.hover))
+        .on_click((_, cx) => { s.index = i; this.openSession(cx); })
+        .child(div().text_size(14).truncate().child(row.title || "Untitled"))
+        .child(div().max_h(38).overflow_hidden().text_size(13).text_color(t.muted).child("Agent: " + clip(row.last, 220)))
+        .child(h_flex().gap(6).items_center().text_size(12).text_color(t.dim)
+          .child(image(row.agent === "claude" ? "mods/chat/claude-star.svg" : "icons/" + row.agent + ".svg").w(14).h(14).flex_none())
+          .child(div().truncate().child(meta.join("  ·  ")))));
+    });
+    if (!rows.length) list.child(div().px(16).py(14).text_size(13).text_color(t.dim).child(s.rows ? "No matching sessions" : "Loading…"));
+    const hint = (key, label) => h_flex().gap(6).items_center()
+      .child(div().px(6).rounded(4).bg(t.raised).child(key)).child(div().child(label));
+    const modal = v_flex().id("sessions-modal").font_family(FONT).w_full().max_w(640).h_full().max_h(620).bg(t.background)
+      .rounded(10).border(1).border_color(t.border).overflow_hidden().text_color(t.foreground)
+      .on_click((_, cx) => cx.stop_propagation())
+      .child(h_flex().px(16).pt(14).pb(10).items_start().justify_between()
+        .child(v_flex().child(div().text_size(15).font_semibold().child("Resume session"))
+          .child(div().text_size(13).text_color(t.dim).child("Conversation history")))
+        .child(div().id("sessions-close").px(8).cursor_pointer().text_color(t.muted).hover(x => x.text_color(t.foreground))
+          .on_click((_, cx) => this.closeSessions(cx)).child("×")))
+      .child(h_flex().mx(16).rounded(8).border(1).border_color(t.border).overflow_hidden()
+        .child(tab("project", "Project")).child(tab("all", "All")))
+      .child(h_flex().mx(16).mt(10).mb(10).px(12).py(8).gap(8).items_center().rounded(8).border(2).border_color(t.accent)
+        .child(div().text_color(t.dim).child("⌕")).child(Input.new(this.sessionSearch).flex_1().text_size(14)))
+      .child(div().px(16).py(8).border_t(1).border_color(t.border).text_size(13).text_color(t.muted)
+        .child(s.rows ? rows.length + (rows.length === 1 ? " session" : " sessions") : "Loading…"))
+      .child(list)
+      .child(h_flex().px(16).py(9).gap(14).border_t(1).border_color(t.border).text_size(12).text_color(t.muted)
+        .child(hint("↑↓", "Select")).child(hint("tab", "Project/All")).child(hint("↵", "Open")).child(hint("esc", "Close")));
+    return div().id("sessions-backdrop").absolute().top(0).left(0).right(0).bottom(0).bg("#000000aa")
+      .flex().items_center().justify_center().p(24)
+      .on_mouse_down("left", (_, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_, cx) => cx.stop_propagation())
+      .on_click((_, cx) => this.closeSessions(cx))
+      .child(modal);
   }
   // Orca-style action group, shown where the actions happened in the reply: a dim
   // "Ran N commands ✓" header folding one-line rows; a lone action is just its row.
@@ -583,6 +727,8 @@ export default class Chat extends View {
     if (tabFocused && !this.tabFocused) this.input.focus();
     this.tabFocused = tabFocused;
     const root = v_flex().size_full().min_h(0).font_family(FONT).bg(t.background).text_color(t.foreground).text_size(14)
+      .key_context("ChatComposer")
+      .on_action("chat.complete", (_e, cx) => { this.complete(cx); cx.notify(); })
       .on_key_down((e,cx) => this.menuKey(e, cx))
       .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
@@ -714,14 +860,15 @@ export default class Chat extends View {
       }
       pops.permission = pop;
     } else if (this.menu) {
-      const list = v_flex().id("chat-options").font_family(FONT).bg(t.background).rounded(8).border(1).border_color(t.border).max_h(180).overflow_y_scrollbar();
+      const list = v_flex().id("chat-options").font_family(FONT).bg(t.background).rounded(8).border(1).border_color(t.border).max_h(260).overflow_y_scrollbar();
       for (const [index, item] of this.choices().entries()) {
-        const label = this.menu === "history" ? nameOf(item.agent) + " · " + item.title :
-          this.menu === "agent" ? nameOf(item) : this.menu === "commands" ? "/" + item : item;
-        list.child(button(label, cx => this.select(item, cx), "option-" + (item.id || item))
+        const label = this.menu === "agent" ? nameOf(item) : this.menu === "commands" ? "/" + item : item;
+        const description = this.menu === "commands" ? BUILTIN_COMMANDS[item] || this.catalog[this.agent]?.descriptions?.[item] : null;
+        list.child(button(description ? v_flex().child(div().child(label))
+            .child(div().text_size(11).text_color(t.dim).truncate().child(description)) : label,
+          cx => this.select(item, cx), "option-" + (item.id || item))
           .when(index === (this.choice || 0), el => el.bg(t.hover)));
       }
-      if (this.menu === "history" && !this.matches.length) list.child(div().child("No matching conversations"));
       floating.push(list);
     }
     if (c?.context) {
@@ -824,7 +971,8 @@ export default class Chat extends View {
       .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
         .child(svg("mods/chat/branch.svg").size(14).flex_none())
         .child(div().min_w(0).truncate().child(this.branch))));
-    return root.child(h_flex().w_full().px(24).pb(14).justify_center()
+    root.child(h_flex().w_full().px(24).pb(14).justify_center()
       .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
+    return this.sessions ? root.relative().child(this.sessionsModal(t)) : root;
   }
 }

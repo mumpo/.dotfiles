@@ -40,7 +40,7 @@ class Sessions(unittest.TestCase):
         self.assertEqual(new["options"], {"model": "x"})
         self.assertIsNone(store.read(self.db, old["id"])["job"])
         self.assertEqual(self.call("state")["id"], new["id"])
-        self.assertEqual(self.call("search", query="remember")[0]["id"], old["id"])
+        self.assertEqual(self.call("sessions", scope="project", query="remember")[0]["id"], old["id"])
 
     def test_resume_replaces_only_after_confirmation(self):
         with patch("bridge.subprocess.Popen") as proc:
@@ -50,15 +50,15 @@ class Sessions(unittest.TestCase):
             self.call("open", slot="b")
             b = self.call("send", slot="b", text="other", options={})
             self.call("close", slot="b")
-        self.assertEqual([r["id"] for r in self.call("search", query="other")], [b["id"]])
-        self.assertEqual(self.call("search", query="one"), [])
+        self.assertEqual([r["id"] for r in self.call("sessions", scope="project", query="other")], [b["id"]])
+        self.assertEqual(self.call("sessions", scope="project", query="one"), [])
         self.assertEqual(self.call("resume", id=b["id"]), {"confirmation": True})
         self.assertEqual(len(self.call("state")["queue"]), 1)
         self.assertEqual(self.call("resume", id=b["id"], confirmed=True)["id"], b["id"])
         old = store.read(self.db, a["id"])
         self.assertIsNone(old["job"])
         self.assertEqual(old["queue"], [])
-        self.assertEqual(self.call("search", query="one")[0]["id"], a["id"])
+        self.assertEqual(self.call("sessions", scope="project", query="one")[0]["id"], a["id"])
 
     def test_fork_and_edit_are_independent(self):
         with patch("bridge.subprocess.Popen") as proc:
@@ -103,19 +103,23 @@ class Sessions(unittest.TestCase):
         chat = store.read(self.db, sent["id"])
         self.assertIsNone(chat["job"])
         self.assertEqual(chat["queue"], [])
-        self.assertEqual(self.call("search", query="active prompt")[0]["id"], sent["id"])
-        self.assertEqual(self.call("search", query="queued prompt"), [])
+        self.assertEqual(self.call("sessions", scope="project", query="active prompt")[0]["id"], sent["id"])
+        self.assertEqual(self.call("sessions", scope="project", query="queued prompt"), [])
 
     def test_cli_history_uses_folder_and_message_text(self):
         path = self.root / "sample.jsonl"
-        path.write_text(json.dumps({"type":"user","cwd":str(self.root),"message":{"content":"needle"}}))
-        with patch.object(history, "native_files", return_value=[("claude","session",path,"title")]):
-            result = self.call("search", query="needle")[0]
+        lines = [{"type":"user","cwd":str(self.root),"message":{"content":"needle"}},
+                 {"type":"assistant","message":{"content":[{"type":"text","text":"haystack"}]}}]
+        path.write_text("\n".join(map(json.dumps, lines)))
+        with patch.object(history, "all_native_files", return_value=[("claude","session",path,"title",None)]):
+            result = self.call("sessions", scope="project", query="needle")[0]
+            self.assertEqual((result["title"], result["last"], result["count"]), ("needle", "haystack", 2))
+            self.assertEqual(self.call("sessions", scope="all", query="")[0]["id"], result["id"])
             c = self.call("resume", id=result["id"])
             self.assertEqual((c["native"],c["agent"]), ("session","claude"))
-            self.assertFalse(self.call("search", query="needle"))
+            self.assertFalse(self.call("sessions", scope="project", query="needle"))
             self.call("close")
-            self.assertEqual(len(self.call("search", query="needle")),1)
+            self.assertEqual(len(self.call("sessions", scope="project", query="needle")),1)
 
 
 class Protocol(unittest.TestCase):

@@ -15,7 +15,7 @@ def connect():
     db = sqlite3.connect(ROOT / "sessions.sqlite", timeout=10)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, cwd TEXT, data TEXT, updated REAL);
-        CREATE TABLE IF NOT EXISTS search_cache(path TEXT PRIMARY KEY, stamp INTEGER, title TEXT, body TEXT);
+        CREATE TABLE IF NOT EXISTS sessions_cache(path TEXT PRIMARY KEY, stamp INTEGER, data TEXT);
         CREATE TABLE IF NOT EXISTS hosts(slot TEXT PRIMARY KEY, tab TEXT);
         CREATE TABLE IF NOT EXISTS bindings(slot TEXT PRIMARY KEY, chat TEXT);
         CREATE TABLE IF NOT EXISTS tabs(slot TEXT PRIMARY KEY, chat TEXT UNIQUE);

@@ -80,8 +80,33 @@ def transport(args, cwd):
             proc.stdout.close()
 
 
+def describe(path):
+    """`description` from a SKILL.md / command file's frontmatter, folded to one line."""
+    try:
+        head = Path(path).read_text(errors="replace")[:4000]
+    except OSError:
+        return ""
+    match = re.match(r"---\s*\n(.*?)\n---", head, re.S)
+    if not match:
+        return ""
+    lines = match.group(1).splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("description:"):
+            value = line.split(":", 1)[1].strip()
+            if value[:1] in ">|":
+                value = ""
+                for rest in lines[i + 1:]:
+                    if not rest.startswith((" ", "\t")):
+                        break
+                    value += " " + rest.strip()
+            return " ".join(value.strip().strip("\"'").split())
+    return ""
+
+
 def catalog(agent, cwd):
-    commands = set(native_commands(agent, cwd))
+    native = native_commands(agent, cwd)
+    commands = set(native)
+    descriptions = {name: d for name, path in native.items() if (d := describe(path))}
     if agent == "claude":
         req = {"type":"control_request", "request_id":"catalog", "request":{"subtype":"initialize"}}
         result = subprocess.run(["claude","-p","--verbose","--input-format","stream-json",
@@ -92,8 +117,9 @@ def catalog(agent, cwd):
             if event.get("type") == "control_response":
                 data = event["response"].get("response", {})
                 commands.update(c["name"] for c in data.get("commands", []))
+                descriptions.update({c["name"]: " ".join(c["description"].split()) for c in data.get("commands", []) if c.get("description")})
                 choices = {m["value"]:m.get("supportedEffortLevels", []) for m in data.get("models", [])}
-                return {"models":choices, "commands":sorted(commands), "default":"default"}
+                return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":"default"}
         raise RuntimeError(result.stderr.strip() or "Claude model list unavailable.")
     choices = models()
     if not choices:
@@ -110,7 +136,7 @@ def catalog(agent, cwd):
                     items = event["result"]["data"]
                     choices = {m["model"]:[v["reasoningEffort"] for v in m["supportedReasoningEfforts"]] for m in items}
                     break
-    return {"models":choices, "commands":sorted(commands), "default":next(iter(choices), None)}
+    return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":next(iter(choices), None)}
 
 
 def prompt(chat, native_fork=False):
