@@ -1,0 +1,339 @@
+"""Bidirectional transports for one agent turn. All policy decisions come from the agent or the user."""
+import base64
+import json
+import re
+import mimetypes
+import os
+import queue
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from history import models, native_commands
+
+
+@contextmanager
+def transport(args, cwd):
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=errors, start_new_session=True, text=True)
+        events = queue.Queue()
+
+        def reader():
+            try:
+                for line in proc.stdout:
+                    if line.strip():
+                        events.put(json.loads(line))
+            except Exception as exc:
+                events.put(exc)
+            finally:
+                events.put(None)
+
+        threading.Thread(target=reader, daemon=True).start()
+
+        def send(obj):
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+
+        def incoming(alive, cancel=None):
+            while alive():
+                try:
+                    event = events.get(timeout=.15)
+                except queue.Empty:
+                    continue
+                if isinstance(event, Exception):
+                    raise event
+                if event is None:
+                    errors.seek(0)
+                    raise RuntimeError(errors.read().decode(errors="replace")[-2000:] or "Agent disconnected.")
+                yield event
+            if cancel:
+                try:
+                    cancel()
+                    deadline = time.monotonic() + 1
+                    while time.monotonic() < deadline:
+                        event = events.get(timeout=max(.01, deadline - time.monotonic()))
+                        if not event or (isinstance(event, dict) and
+                                         (event.get("type") == "result" or event.get("method") == "turn/completed")):
+                            break
+                except (BrokenPipeError, OSError, queue.Empty):
+                    pass
+            raise InterruptedError()
+
+        try:
+            yield send, incoming
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+            except ProcessLookupError:
+                pass
+            proc.stdin.close()
+            proc.stdout.close()
+
+
+def catalog(agent, cwd):
+    commands = set(native_commands(agent, cwd))
+    if agent == "claude":
+        req = {"type":"control_request", "request_id":"catalog", "request":{"subtype":"initialize"}}
+        result = subprocess.run(["claude","-p","--verbose","--input-format","stream-json",
+                                 "--output-format","stream-json"], cwd=cwd, input=json.dumps(req)+"\n",
+                                capture_output=True, text=True, timeout=15)
+        for line in result.stdout.splitlines():
+            event = json.loads(line)
+            if event.get("type") == "control_response":
+                data = event["response"].get("response", {})
+                commands.update(c["name"] for c in data.get("commands", []))
+                choices = {m["value"]:m.get("supportedEffortLevels", []) for m in data.get("models", [])}
+                return {"models":choices, "commands":sorted(commands), "default":"default"}
+        raise RuntimeError(result.stderr.strip() or "Claude model list unavailable.")
+    choices = models()
+    if not choices:
+        deadline = time.monotonic() + 10
+        with transport(["codex","app-server","--stdio"], cwd) as (send,incoming):
+            send({"id":1, "method":"initialize", "params":{"clientInfo":{"name":"herdr_chat","version":"1"}}})
+            for event in incoming(lambda: time.monotonic() < deadline):
+                if event.get("error"):
+                    raise RuntimeError(event["error"]["message"])
+                if event.get("id") == 1:
+                    send({"method":"initialized"})
+                    send({"id":2, "method":"model/list", "params":{}})
+                elif event.get("id") == 2:
+                    items = event["result"]["data"]
+                    choices = {m["model"]:[v["reasoningEffort"] for v in m["supportedReasoningEfforts"]] for m in items}
+                    break
+    return {"models":choices, "commands":sorted(commands), "default":next(iter(choices), None)}
+
+
+def prompt(chat, native_fork=False):
+    message = chat["messages"][-2]
+    text = message["text"]
+    if message.get("files"):
+        text += "\n\nReferenced project files:\n" + "\n".join(message["files"])
+    if message.get("fileContents"):
+        text += "\n\nAttached file contents:\n" + json.dumps(message["fileContents"], ensure_ascii=False)
+    # A fork or edit starts a new native session at this exact message boundary.
+    if not chat["native"] and not native_fork and len(chat["messages"]) > 2:
+        context = [{k: v for k, v in m.items() if k in ("role", "text", "files", "fileContents", "images", "tools")}
+                   for m in chat["messages"][:-2]]
+        text = "Conversation so far:\n" + json.dumps(context, ensure_ascii=False) + "\n\n" + text
+    return text, message.get("images", [])
+
+
+# Permission modes from the chat UI, per agent. Other values pass through unchanged.
+CLAUDE_MODES = {"ask":"default", "edits":"acceptEdits", "auto":"auto", "full":"bypassPermissions"}
+CODEX_MODES = {"ask":("read-only","on-request"), "edits":("workspace-write","on-request"),
+               "auto":("workspace-write","on-failure"), "full":("danger-full-access","never")}
+
+
+def codex(chat, update, alive, ask):
+    opts = chat["options"]
+    previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
+    checkpoint = previous.get("checkpoint") if not chat["native"] else None
+    text, images = prompt(chat, bool(checkpoint))
+    content = [{"type":"text", "text":text, "text_elements":[]}]
+    content.extend({"type":"localImage", "path":path} for path in images)
+    name = text.split(maxsplit=1)[0].removeprefix("/") if text.startswith("/") else None
+    if name:
+        skill = native_commands("codex", chat["cwd"]).get(name)
+        if skill:
+            content.append({"type":"skill", "name":name, "path":skill})
+    with transport(["codex", "app-server", "--stdio"], chat["cwd"]) as (send, incoming):
+        def request(i, method, params):
+            send(dict(id=i, method=method, params=params))
+        request(1, "initialize", {"clientInfo":{"name":"herdr_chat","title":"Herdr Chat","version":"1"}})
+        sid = turn_id = None
+        def cancel():
+            if sid and turn_id:
+                request(4, "turn/interrupt", {"threadId":sid,"turnId":turn_id})
+        for event in incoming(alive, cancel):
+            i, method, data = event.get("id"), event.get("method", ""), event.get("params", {})
+            if i is not None and not method:
+                if "error" in event:
+                    raise RuntimeError(event["error"].get("message", "Codex request failed"))
+                if i == 1:
+                    send({"method":"initialized"})
+                    config = {"cwd":chat["cwd"]}
+                    if opts.get("model"):
+                        config["model"] = opts["model"]
+                    if opts.get("permission"):
+                        sandbox, policy = CODEX_MODES.get(opts["permission"], (opts["permission"], "on-request"))
+                        config.update(sandbox=sandbox, approvalPolicy=policy)
+                    if chat["native"]:
+                        config["threadId"] = chat["native"]
+                    method = "thread/resume" if chat["native"] else "thread/start"
+                    if checkpoint:
+                        method = "thread/fork"
+                        config.update(threadId=checkpoint["session"], lastTurnId=checkpoint["turn"])
+                    request(2, method, config)
+                elif i == 2:
+                    sid = event["result"]["thread"]["id"]
+                    update("native", sid)
+                    params = {"threadId":sid, "input":content}
+                    if opts.get("effort"):
+                        params["effort"] = opts["effort"]
+                    request(3, "turn/start", params)
+            elif i is not None:
+                if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
+                    answer = verdict(ask(method, data))
+                    decision = ("acceptForSession" if answer["session"] else "accept") if answer["allow"] else "decline"
+                    send({"id":i, "result":{"decision":decision}})
+                elif method in ("applyPatchApproval", "execCommandApproval"):
+                    answer = verdict(ask(method, data))
+                    decision = ("approved_for_session" if answer["session"] else "approved") if answer["allow"] \
+                        else {"denied":{"rejection":answer["message"] or "Declined in Herdr"}}
+                    send({"id":i, "result":{"decision":decision}})
+                elif method == "item/permissions/requestApproval":
+                    answer = verdict(ask(method, data))
+                    send({"id":i, "result":{"scope":"session" if answer["session"] else "turn",
+                                            "permissions":data["permissions"] if answer["allow"] else {}}})
+                else:
+                    send({"id":i, "error":{"code":-32601, "message":"Unsupported Herdr client request: " + method}})
+            elif method == "thread/tokenUsage/updated":
+                usage = data.get("tokenUsage", {})
+                if usage.get("modelContextWindow"):
+                    update("context", dict(used=usage["last"]["totalTokens"], max=usage["modelContextWindow"], categories=[]))
+            elif method == "turn/started":
+                turn_id = data["turn"]["id"]
+            elif method == "item/agentMessage/delta":
+                update("delta", data["delta"])
+            elif method in ("item/started", "item/completed"):
+                item = data["item"]
+                if item["type"] == "agentMessage":
+                    if method == "item/started":
+                        update("paragraph", "")
+                    elif item.get("text"):
+                        update("final_text", item["text"])
+                elif item["type"] in ("commandExecution","fileChange","mcpToolCall","webSearch","dynamicToolCall"):
+                    if method == "item/started":
+                        label = item.get("command") or item["type"]
+                        update("status", "Running " + " ".join(str(label).split())[:80] + "…")
+                    update("tool", (item["id"], item))
+            elif method == "turn/completed":
+                turn = data["turn"]
+                update("checkpoint", turn["id"])
+                if turn.get("error"):
+                    raise RuntimeError(turn["error"]["message"])
+                return
+
+
+def verdict(answer):
+    """What the user decided: allow, for the rest of the session, or a message when denying."""
+    return answer if isinstance(answer, dict) else dict(allow=bool(answer), session=False, message="")
+
+
+WORKTREE_MOVES = (re.compile("Created worktree at \u201c([^\u201d]+)\u201d"),
+                  re.compile("Session is now back in \u201c([^\u201d]+)\u201d"))
+
+
+def worktree_cwd(content):
+    """The folder the session moved to, when a tool result says EnterWorktree/ExitWorktree ran."""
+    if isinstance(content, list):
+        content = " ".join(c.get("text", "") for c in content if isinstance(c, dict))
+    if not isinstance(content, str):
+        return None
+    for pattern in WORKTREE_MOVES:
+        found = pattern.search(content)
+        if found:
+            return found.group(1)
+    return None
+
+
+def claude(chat, update, alive, ask):
+    opts = chat["options"]
+    args = ["claude", "-p", "--verbose", "--input-format","stream-json","--output-format","stream-json",
+            "--include-partial-messages", "--permission-prompt-tool", "stdio"]
+    for key, flag in (("model","--model"), ("effort","--effort"), ("permission","--permission-mode")):
+        if opts.get(key):
+            args.extend([flag, CLAUDE_MODES.get(opts[key], opts[key]) if key == "permission" else opts[key]])
+    previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
+    checkpoint = previous.get("checkpoint") if not chat["native"] else None
+    if chat["native"]:
+        args.extend(["--resume", chat["native"]])
+    elif checkpoint:
+        args.extend(["--resume", checkpoint["session"], "--fork-session", "--resume-session-at", checkpoint["turn"]])
+    text, images = prompt(chat, bool(checkpoint))
+    content = [{"type":"text","text":text}]
+    for path in images:
+        content.append({"type":"image","source":{"type":"base64","media_type":mimetypes.guess_type(path)[0],
+                       "data":base64.b64encode(Path(path).read_bytes()).decode()}})
+    with transport(args, chat["cwd"]) as (send, incoming):
+        send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
+              "session_id":chat["native"] or ""})
+        def cancel():
+            send({"type":"control_request", "request_id":str(uuid.uuid4()), "request":{"subtype":"interrupt"}})
+        for event in incoming(alive, cancel):
+            kind = event["type"]
+            if kind == "system" and event.get("subtype") == "init":
+                update("native", event["session_id"])
+                update("commands", event.get("slash_commands", []))
+            elif kind == "control_request":
+                req = event["request"]
+                if req["subtype"] == "can_use_tool":
+                    answer = verdict(ask(req["tool_name"], req["input"]))
+                    if answer["allow"]:
+                        result = {"behavior":"allow","updatedInput":req["input"]}
+                        if answer["session"]:
+                            result["updatedPermissions"] = req.get("permission_suggestions") or [
+                                {"type":"addRules", "rules":[{"toolName":req["tool_name"]}],
+                                 "behavior":"allow", "destination":"session"}]
+                    else:
+                        result = {"behavior":"deny","message":answer["message"] or "Declined in Herdr"}
+                    response = {"subtype":"success","response":result}
+                else:
+                    response = {"subtype":"error","error":"Unsupported control request"}
+                send({"type":"control_response","response":dict(response,request_id=event["request_id"])})
+            elif kind == "stream_event":
+                part = event["event"]
+                if part["type"] == "message_start":
+                    update("paragraph", "")
+                elif part["type"] == "content_block_start":
+                    block = part.get("content_block", {})
+                    if block.get("type") == "thinking":
+                        update("status", "Thinking…")
+                    elif block.get("type") == "tool_use":
+                        update("status", "Running " + block.get("name", "tool") + "…")
+                elif part["type"] == "content_block_delta" and part["delta"]["type"] == "text_delta":
+                    update("delta", part["delta"]["text"])
+            elif kind in ("assistant","user"):
+                if kind == "assistant" and event.get("uuid"):
+                    update("checkpoint", event["uuid"])
+                blocks = event.get("message",{}).get("content",[])
+                if isinstance(blocks, list):
+                    full = "".join(b.get("text","") for b in blocks if b.get("type") == "text")
+                    if kind == "assistant" and full:
+                        update("final_text", full)
+                    for b in blocks:
+                        if kind == "assistant" and b.get("type") == "tool_use":
+                            args_in = b.get("input") or {}
+                            detail = args_in.get("description") or args_in.get("command") or args_in.get("file_path") or args_in.get("pattern") or ""
+                            update("status", (b.get("name", "tool") + (": " + " ".join(str(detail).split())[:80] if detail else "")) + "…")
+                        if kind == "user" and b.get("type") == "tool_result":
+                            moved = worktree_cwd(b.get("content"))
+                            if moved:
+                                update("cwd", moved)
+                        if b.get("type") in ("tool_use","tool_result"):
+                            update("tool", (b.get("id") or b["tool_use_id"], b))
+            elif kind == "result":
+                if event.get("is_error"):
+                    raise RuntimeError(event.get("result") or str(event.get("errors", "Claude failed")))
+                if event.get("result"):
+                    update("final_text", event["result"])
+                # The context meter comes from the same process; wait for its answer, then finish.
+                send({"type":"control_request", "request_id":"context", "request":{"subtype":"get_context_usage"}})
+
+            elif kind == "control_response" and event["response"].get("request_id") == "context":
+                reply = event["response"]
+                if reply.get("subtype") == "success":
+                    usage = reply["response"]
+                    update("context", dict(used=usage["totalTokens"], max=usage["maxTokens"],
+                                           categories=[dict(name=c["name"], tokens=c["tokens"], kind=c["kind"]) for c in usage["categories"]]))
+                return

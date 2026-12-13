@@ -4,7 +4,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { run, exec, home, theme, props, closeOverlay, notify } from "herdr";
+import { openOverlay, run, exec, home, theme, props, closeOverlay, notify } from "herdr";
 
 const ROOT = "dev";
 const VISIBLE = 10;
@@ -159,7 +159,7 @@ export default class ProjectClone extends View {
       }
     }
     this.close();
-    run("space.new", { folder: dir });
+    openOverlay({mod: "chat-space", kind: "window", width: 2, height: 2, frame: "none", props: {folder: dir}});
   }
 
   render() {

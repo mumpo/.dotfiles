@@ -289,7 +289,8 @@ export default class BranchPicker extends View {
     const existing = spaces().find(s => s.machine === target.on && (s.folder === tree.path || panes().some(p => p.cwd === tree.path && s.tabs.some(t => t.id === p.tab))));
     this.change(false);
     if (existing) run("space.select", { id: existing.id });
-    else run("space.new", { folder: tree.path, machine: target.on ?? "" });
+    else if (target.on) run("space.new", {folder: tree.path, machine: target.on});
+    else openOverlay({mod: "chat-space", kind: "window", width: 2, height: 2, frame: "none", props: {folder: tree.path}});
   }
 
   pull() {

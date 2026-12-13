@@ -23,7 +23,13 @@ const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 // `ps`: panes(), read once by the caller (each read copies every pane).
 function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+  // A chat pane has no terminal: it publishes its folder (it moves into a worktree on request).
+  const chats = shared("chat.cwd") ?? {};
+  for (const p of ps) {
+    const at = p.cwd || (p.mod === "chat" ? chats[p.tab] : null);
+    if (tabs.has(p.tab) && at) return at;
+  }
+  return s.folder;
 }
 // space id -> { at } of a worktree removal in flight (space-close mod): the number turns into a bouncing trash can.
 const removing = (id) => { const r = (shared("space-close.removing") || {})[id]; return Boolean(r && Date.now() - r.at < 600000); };
@@ -60,6 +66,12 @@ function tabName(c, ps) {
   const title = p?.program?.agent ? p.title?.replace(/^[^\p{L}\p{N}]+/u, "").trim() : "";
   return title || p?.program?.name || "Terminal";
 }
+
+// A chat tab has no terminal: show the icon of the agent it talks to.
+const chatProgram = (tab, ps) => {
+  const agent = ps.some((p) => p.tab === tab && p.mod === "chat") && shared("chat.tabagent")?.[tab];
+  return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : `icons/${agent}.svg`, tint: false } : null;
+};
 
 export default class Spaces extends View {
   init(_props, cx) {
@@ -352,12 +364,12 @@ export default class Spaces extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "Connecting…" : "Connect"))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
+            .on_click((_e, cx) => { cx.stop_propagation(); m ? run("space.new", {machine: m}) : run("mod.open", {name: "chat-space"}); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .on_click(() => m ? run("space.new", {machine: m}) : run("mod.open", {name: "chat-space"}))
         .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
@@ -398,7 +410,7 @@ export default class Spaces extends View {
   }
 
   tabRow(c, space, tree, last, ps, t) {
-    const program = ps.find((p) => p.tab === c.id && p.program?.agent)?.program ?? ps.find((p) => p.tab === c.id)?.program;
+    const program = chatProgram(c.id, ps) ?? ps.find((p) => p.tab === c.id && p.program?.agent)?.program ?? ps.find((p) => p.tab === c.id)?.program;
     const name = tabName(c, ps);
     const on = c.active && space.active;
     // Quick jump (the quick-jump mod): a badge while its letters still match what was typed.
@@ -521,7 +533,7 @@ export default class Spaces extends View {
         .when(collapsed, el => el.pl(0).pr(0).justify_center())
         .when(!collapsed, el => el.child(div()))
         .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14))))
+          .on_click(() => run("mod.open", {name: "chat-space"})).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
         .children(this.grouped(t, collapsed)));

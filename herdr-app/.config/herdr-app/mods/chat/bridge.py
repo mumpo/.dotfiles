@@ -1,0 +1,371 @@
+"""Small local commands for the Herdr view; detached workers own agent stdio for a turn."""
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+import history
+import providers
+from store import ROOT, connect, finish, fresh, read, save, stop, transaction
+
+
+def worker(db, key, job):
+    # Wait until the sender commits its reservation.
+    with transaction(db):
+        pass
+
+    def alive():
+        return read(db, key)["job"] == job
+
+    def change(fn):
+        with transaction(db):
+            chat = read(db, key)
+            if chat["job"] != job:
+                raise InterruptedError()
+            fn(chat)
+            save(db, chat)
+
+    def update(kind, value):
+        def apply(chat):
+            reply = chat["messages"][-1]
+            if kind in ("native", "commands", "context", "cwd"):
+                chat[kind] = value
+            elif kind == "checkpoint":
+                reply["checkpoint"] = {"session":chat["native"], "turn":value}
+            elif kind == "paragraph":
+                reply["prefix"] = reply["text"].rstrip()
+                reply["text"] = reply["prefix"]
+            elif kind == "status":
+                reply["status"] = value
+            elif kind == "delta":
+                reply.pop("status", None)
+                if reply.get("prefix") and reply["text"] == reply["prefix"]:
+                    reply["text"] += "\n\n"
+                reply["text"] += value
+            elif kind == "final_text":
+                reply["text"] = "\n\n".join(filter(None, [reply.get("prefix"), value]))
+            elif kind == "tool":
+                ident, item = value
+                tools = reply.setdefault("tools", {})
+                if ident not in tools:
+                    # Text length at arrival lets the UI interleave actions with the text.
+                    tools[ident] = {"pos": len(reply["text"].rstrip())}
+                tools[ident].update(item)
+        change(apply)
+
+    def ask(name, details):
+        token = str(uuid.uuid4())
+        change(lambda c: c.update(approval=dict(token=token, name=name, details=details)))
+        while alive():
+            approval = read(db, key)["approval"]
+            if approval and "allow" in approval:
+                change(lambda c: c.update(approval=None))
+                return dict(allow=approval["allow"], session=approval.get("session", False),
+                            message=approval.get("message", ""))
+            time.sleep(.15)
+        raise InterruptedError()
+
+    try:
+        while alive():
+            chat = read(db, key)
+            runner = providers.codex if chat["agent"] == "codex" else providers.claude
+            runner(chat, update, alive, ask)
+            def advance(c):
+                if c["queue"]:
+                    finish(c)
+                    next_message = c["queue"].pop(0)
+                    c["options"] = next_message.pop("options", c["options"])
+                    append_turn(c, next_message)
+                else:
+                    stop(c)
+            change(advance)
+    except InterruptedError:
+        pass
+    except Exception as exc:
+        with transaction(db):
+            chat = read(db, key)
+            if chat["job"] == job:
+                stop(chat)
+                chat["error"] = str(exc)
+                save(db, chat)
+
+
+def append_turn(chat, message):
+    chat["messages"].extend([message, {"role":"assistant", "text":""}])
+    if len(chat["messages"]) == 2 and chat["title"] == "Chat":
+        chat["title"] = " ".join(message["text"].split())[:52] or "Image"
+
+
+def assign(db, slot, chat):
+    other = db.execute("SELECT slot FROM tabs WHERE chat=?", (chat["id"],)).fetchone()
+    if other and other[0] != slot:
+        raise ValueError("This conversation is already open.")
+    save(db, chat)
+    db.execute("INSERT OR REPLACE INTO bindings VALUES(?,?)", (slot, chat["id"]))
+    db.execute("INSERT OR REPLACE INTO tabs VALUES(?,?)", (slot, chat["id"]))
+
+
+def find(db, cwd, query, live_tabs=()):
+    active = {r[0] for r in db.execute("SELECT chat FROM tabs")}
+    active.update(key for key, tab in db.execute("SELECT chat,tab FROM bindings JOIN hosts USING(slot)")
+                  if tab in live_tabs)
+    native = set()
+    rows = []
+    def add(key, agent, title, messages):
+        if key in active or not messages:
+            return
+        if query in title.lower() or any(query in m["text"].lower() for m in messages):
+            rows.append(dict(id=key, agent=agent, title=title))
+    for key, raw in db.execute("SELECT id,data FROM chats WHERE cwd=? ORDER BY updated DESC", (cwd,)):
+        c = json.loads(raw)
+        native.update([c["native"], *c.get("previousNative", [])])
+        add(key, c["agent"], c["title"], c["messages"])
+    for agent, sid, path, title in history.native_files(cwd):
+        if sid in native:
+            continue
+        try:
+            stamp = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        row = db.execute("SELECT title,body FROM search_cache WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+        if row is None:
+            msgs, label = history.transcript(agent, path, cwd)
+            row = (label or title or (msgs[0]["text"][:52] if msgs else ""),
+                   "\n".join(m["text"].lower() for m in msgs))
+            with db:
+                db.execute("INSERT OR REPLACE INTO search_cache VALUES(?,?,?,?)", (str(path), stamp, *row))
+        if row[1] and (query in row[0].lower() or query in row[1]):
+            rows.append(dict(id=agent + ":" + sid, agent=agent, title=row[0]))
+    return rows
+
+
+def import_chat(db, cwd, key):
+    if ":" not in key:
+        chat = read(db, key)
+        if chat["cwd"] != cwd:
+            raise ValueError("This chat belongs to another folder.")
+        return chat
+    agent_name, session = key.split(":", 1)
+    for (raw,) in db.execute("SELECT data FROM chats WHERE cwd=?", (cwd,)):
+        existing = json.loads(raw)
+        if existing["agent"] == agent_name and existing["native"] == session:
+            return existing
+    for agent, sid, path, title in history.native_files(cwd):
+        if key == agent + ":" + sid:
+            msgs, label = history.transcript(agent, path, cwd)
+            if msgs:
+                chat = fresh(cwd, agent)
+                chat.update(native=sid, messages=msgs, title=label or title or msgs[0]["text"][:52])
+                return chat
+    raise ValueError("The native transcript is no longer available.")
+
+
+def clipboard_image():
+    path = ROOT / (str(uuid.uuid4()) + ".png")
+    script = """ObjC.import('AppKit');function run(args) {
+      const board = $.NSPasteboard.generalPasteboard;
+      let data = board.dataForType($.NSPasteboardTypePNG);
+      if (data.isNil()) data = board.dataForType($.NSPasteboardTypeTIFF);
+      if (data.isNil()) throw Error('Clipboard has no image');
+      const rep = $.NSBitmapImageRep.imageRepWithData(data);
+      const png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({}));
+      if (!png.writeToFileAtomically(args[0], true)) throw Error('Cannot save image');
+    }"""
+    result = subprocess.run(["osascript","-l","JavaScript","-e",script,str(path)], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or "Cannot read the clipboard image.")
+    try:
+        return attachment(path, ".png")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def attachment(path, suffix):
+    # Capture dropped and pasted images before the source file moves or a queued turn starts.
+    digest = hashlib.sha256()
+    with path.open("rb") as source, tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as copy:
+        temporary = Path(copy.name)
+        try:
+            while True:
+                block = source.read(1024 * 1024)
+                if not block:
+                    break
+                digest.update(block)
+                copy.write(block)
+            copy.flush()
+            target = ROOT / (digest.hexdigest() + suffix)
+            temporary.replace(target)
+            return str(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def attachments(message, cwd, names=None):
+    # `names`: display names for paths whose own name is not the original (pasted or re-attached).
+    names = names or {}
+    images = []
+    labels = []
+    vectors = []
+    for value in message["images"]:
+        path = Path(value)
+        if path.suffix.lower() == ".svg":
+            # Models take no SVG as an image; it is text, so send its markup like a file.
+            if not path.is_file() or path.stat().st_size > 256 * 1024:
+                raise ValueError("Choose an SVG under 256 KB.")
+            message.setdefault("fileContents", {})[path.name] = path.read_text()
+            vectors.append(path.name)
+            continue
+        if path.suffix.lower() not in (".png",".jpg",".jpeg",".gif",".webp"):
+            raise ValueError("Choose a PNG, JPEG, GIF, or WebP image.")
+        # A pasted image is saved under a hash; the app's data folder holds the copies.
+        label = names.get(value) or ("Pasted image" + path.suffix.lower() if ROOT in path.parents else path.name)
+        images.append(attachment(path, path.suffix.lower()))
+        labels.append(label)
+    for value in message["files"]:
+        path = (Path(cwd) / value).resolve()
+        if os.path.commonpath([cwd, str(path)]) != cwd or not path.is_file():
+            raise ValueError("Choose a file inside this project.")
+        # Larger and binary files are referenced by path for the agent's file tools.
+        if path.stat().st_size <= 256 * 1024:
+            try:
+                content = path.read_text()
+                if "\0" not in content:
+                    message.setdefault("fileContents", {})[value] = content
+            except UnicodeDecodeError:
+                pass
+    message["images"] = images
+    message["imageNames"] = labels
+    message["files"] = [*message["files"], *vectors]
+
+
+def dispatch(db, action, p):
+    if action == "paste":
+        return clipboard_image()
+    cwd = os.path.realpath(p["cwd"])
+    if action == "catalog":
+        return providers.catalog(p["agent"], cwd)
+    if action == "files":
+        result = subprocess.run(["rg","--files","--hidden","-g","!.git","--null"], cwd=cwd,
+                                capture_output=True, check=False)
+        return [s for s in os.fsdecode(result.stdout).split("\0") if s and p["query"].lower() in s.lower()][:12]
+    if action == "search" and p.get("liveTabs"):
+        # Recover leases after an unclean app exit, including previously hidden tabs.
+        with transaction(db):
+            for slot, key, tab in db.execute("SELECT tabs.slot,chat,tab FROM tabs JOIN hosts USING(slot)").fetchall():
+                if tab not in p["liveTabs"]:
+                    stale = read(db, key)
+                    stop(stale)
+                    save(db, stale)
+                    db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
+    if action == "search":
+        return find(db, cwd, p["query"].strip().lower(), p.get("liveTabs", ()))
+    slot = p["slot"]
+    with transaction(db):
+        row = db.execute("SELECT chat FROM tabs WHERE slot=?", (slot,)).fetchone()
+        if action == "close" and not row:
+            return
+        if not row and action != "open":
+            raise ValueError("This chat tab has closed.")
+        chat = read(db, row[0]) if row else fresh(cwd, p.get("agent","codex"))
+        if action == "open":
+            if p.get("tab"):
+                db.execute("INSERT OR REPLACE INTO hosts VALUES(?,?)", (slot,p["tab"]))
+            binding = db.execute("SELECT chat FROM bindings WHERE slot=?", (slot,)).fetchone()
+            if not row and binding:
+                chat = read(db, binding[0])
+            elif not row and p.get("fork"):
+                original = read(db, p["fork"]["id"])
+                chat.update(agent=original["agent"], options=original["options"], title=original["title"],
+                            messages=original["messages"][:p["fork"]["index"]+1])
+            assign(db, slot, chat)
+        elif action == "resume":
+            # Resolve and reserve before displacing the current chat (one transaction).
+            if chat["job"] and not p.get("confirmed"):
+                return {"confirmation": True}
+            next_chat = import_chat(db, cwd, p["id"])
+            stop(chat)
+            save(db, chat)
+            assign(db, slot, next_chat)
+            chat = next_chat
+        elif action == "clear":
+            # The old chat stays in history (resumable); this tab gets a blank one.
+            next_chat = fresh(cwd, chat["agent"])
+            next_chat["options"] = chat["options"]
+            stop(chat)
+            save(db, chat)
+            assign(db, slot, next_chat)
+            chat = next_chat
+        elif action == "close":
+            stop(chat)
+            db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
+        elif action == "title":
+            chat["title"] = p["title"]
+        elif action == "stop":
+            stop(chat)
+        elif action == "approve":
+            a = chat["approval"]
+            if a and a["token"] == p["token"]:
+                a["allow"] = p["allow"] is True
+                a["session"] = p.get("session") is True
+                a["message"] = str(p.get("message") or "")[:2000]
+        elif action == "send":
+            message = dict(role="user", text=p["text"], files=p.get("files",[]), images=p.get("images",[]), at=int(time.time()*1000))
+            attachments(message, cwd, p.get("imageNames"))
+            if chat["job"]:
+                if p.get("edit") is not None:
+                    raise ValueError("Stop the active turn before editing.")
+                message["options"] = p["options"]
+                chat["queue"].append(message)
+            else:
+                index = p.get("edit")
+                if index is not None:
+                    if index < 0 or chat["messages"][index]["role"] != "user":
+                        raise ValueError("Select a user message to edit.")
+                    chat["messages"] = chat["messages"][:index]
+                    if chat["native"]:
+                        chat.setdefault("previousNative", []).append(chat["native"])
+                    chat["native"] = None
+                if not chat["messages"] and not chat["native"]:
+                    chat["agent"] = p["agent"]
+                chat.update(options=p["options"], error="", job=str(uuid.uuid4()))
+                append_turn(chat, message)
+                proc = subprocess.Popen([sys.executable,__file__,"worker",chat["id"],chat["job"]],
+                                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                        start_new_session=True)
+                chat["pid"] = proc.pid
+        elif action == "state":
+            if chat["job"] and chat.get("pid"):
+                try:
+                    os.kill(chat["pid"],0)
+                except ProcessLookupError:
+                    stop(chat)
+                    chat["error"] = "The agent process ended unexpectedly."
+                else:
+                    return chat
+            else:
+                return chat
+        else:
+            raise ValueError("Unknown action")
+        save(db, chat)
+        return None if action == "close" else chat
+
+
+if __name__ == "__main__":
+    try:
+        db = connect()
+        if sys.argv[1] == "worker":
+            worker(db, sys.argv[2], sys.argv[3])
+        else:
+            result = dispatch(db, sys.argv[1], json.loads(sys.argv[2]))
+            if isinstance(result, dict) and "messages" in result:
+                for message in result["messages"]:
+                    for field in ("fileContents", "prefix", "checkpoint"):
+                        message.pop(field, None)
+            print(json.dumps(result))
+    except Exception as exc:
+        sys.exit(str(exc))

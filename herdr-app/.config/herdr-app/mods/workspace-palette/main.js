@@ -33,7 +33,7 @@ const NAMED = [
   ["pane.zoom", {}, "Pane", "Zoom pane", "maximize fullscreen"],
   ...["left", "right", "up", "down"].map((d) => ["pane.go", { direction: d }, "Pane", `Focus pane ${d}`, "move go"]),
   ...["left", "right", "up", "down"].map((d) => ["pane.swap", { direction: d }, "Pane", `Swap pane ${d}`, "move"]),
-  ["space.new", {}, "Space", "New space", "workspace"],
+  ["mod.open", {name: "chat-space"}, "Space", "New space", "workspace"],
   ["mod.open", { name: "project-picker" }, "Space", "Open project…", "folder dev repo space workspace"],
   ["mod.open", { name: "project-clone" }, "Space", "Clone project…", "github gh repo download owner org space workspace"],
   ["space.rename", {}, "Space", "Rename space", "workspace"],

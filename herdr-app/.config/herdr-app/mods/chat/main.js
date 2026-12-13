@@ -1,0 +1,830 @@
+import { View, div, image, svg } from "gpui-kit";
+import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, Popover, HoverCard, h_flex, v_flex } from "gpui-base";
+import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pickFiles,
+  nextCommand, props, run, setShared, settings, shared, spaces, theme } from "herdr";
+
+const FONT = "Inter Variable";
+const nameOf = a => a === "claude" ? "Claude Code" : "Codex";
+const EFFORT_SHORT = { low: "Low", medium: "Med", high: "High", auto: "Auto" };
+const shortEffort = e => e ? (EFFORT_SHORT[e] || e) : null;
+// Orca-style permission modes. The stored option is the key; providers.py maps it per agent.
+const MODES = [
+  {key:"ask", label:"Ask for approval", icon:"perm-ask.svg"},
+  {key:"edits", label:"Accept edits", icon:"perm-edits.svg"},
+  {key:"auto", label:"Approve for me", icon:"perm-auto.svg"},
+  {key:"full", label:"Full access", icon:"perm-full.svg", warn:true},
+];
+const modeOf = key => MODES.find(m => m.key === key) || MODES[0];
+const kilo = n => n >= 1000 ? (n / 1000).toFixed(n < 10000 ? 1 : 0).replace(/\.0$/, "") + "k" : String(n);
+const percent = (n, max) => (Math.round(n / max * 1000) / 10) + "%";
+// 24-hour HH:mm, built by hand: the script engine's toLocale*String ignores the options.
+const clock = (d, full = false) => {
+  const p = n => String(n).padStart(2, "0");
+  const time = p(d.getHours()) + ":" + p(d.getMinutes());
+  return full ? d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + time : time;
+};
+const token = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
+const imagePath = p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p);
+
+function newTab(space, cwd, fork) {
+  const slot = token();
+  run("tab.new", {mod:"chat", name:"Chat " + slot, space, props:{space, cwd, slot, fork}});
+}
+
+function button(label, fn, id = label) {
+  const t = theme();
+  return div().id(id).px(8).py(4).rounded(6).text_size(12).text_color(t.foreground)
+    .cursor_pointer().hover(s => s.bg(t.hover)).on_click((_, cx) => fn(cx)).child(label);
+}
+
+const OUTPUT_LINES = 14;
+
+const base = p => String(p || "").split("/").pop();
+const lineDiff = (old, new_) => [
+  ...(old ? old.split("\n").map(l => "-" + l) : []), ...(new_ ? new_.split("\n").map(l => "+" + l) : [])];
+const tally = lines => ({added:lines.filter(l => l[0] === "+" && !l.startsWith("+++")).length,
+  removed:lines.filter(l => l[0] === "-" && !l.startsWith("---")).length});
+
+// Normalise Codex and Claude tool items into one shape for display.
+function describeTool(tool) {
+  const text = v => typeof v === "string" ? v : v == null ? "" : JSON.stringify(v, null, 2);
+  const input = tool.input || {};
+  const edit = (path, diff, output = "") => ({kind:"edit", label:"Edited", name:base(path), path, title:path,
+    code:"", output, diff, ...tally(diff)});
+  if (tool.type === "commandExecution")
+    return {kind:"command", title:tool.command || "", code:tool.command || "", output:tool.aggregatedOutput || ""};
+  if (tool.type === "fileChange") {
+    const changes = tool.changes || [];
+    const diff = changes.flatMap(c => (c.diff || "").split("\n").filter(Boolean));
+    return edit(changes.map(c => c.path).filter(Boolean).join(", ") || "File change", diff);
+  }
+  if (tool.type === "tool_use" || tool.type === "tool_result") {
+    const output = Array.isArray(tool.content)
+      ? tool.content.map(b => b?.text ?? text(b)).join("\n") : text(tool.content);
+    if (tool.name === "Bash")
+      return {kind:"command", title:input.command || "", code:input.command || "", output};
+    if (tool.name === "Edit") return edit(input.file_path, lineDiff(input.old_string, input.new_string));
+    if (tool.name === "MultiEdit")
+      return edit(input.file_path, (input.edits || []).flatMap(e => lineDiff(e.old_string, e.new_string)));
+    if (tool.name === "Write") return edit(input.file_path, lineDiff("", input.content));
+    if (tool.name === "NotebookEdit") return edit(input.notebook_path || input.file_path, lineDiff("", input.new_source));
+    if (tool.name === "Read")
+      return {kind:"read", label:"Read", name:base(input.file_path), path:input.file_path, title:input.file_path || "Read", code:"", output};
+    if (["Grep", "Glob", "LS"].includes(tool.name)) {
+      const arg = input.pattern || input.path || "";
+      return {kind:"read", label:tool.name === "LS" ? "Listed" : "Searched", name:arg, title:tool.name + " " + arg, code:"", output};
+    }
+    const arg = input.file_path || input.pattern || input.path || input.url || input.query || input.description || "";
+    return {kind:"other", title:[tool.name, arg].filter(Boolean).join(" "), code:text(tool.input), output};
+  }
+  return {kind:"other", title:tool.type || "Tool", code:"", output:text(tool)};
+}
+
+function groupLabel(items) {
+  const counts = new Map();
+  for (const d of items) counts.set(d.kind, (counts.get(d.kind) || 0) + 1);
+  const plural = (c, w) => c + " " + w + (c === 1 ? "" : "s");
+  const words = {command:["ran", "command"], read:["read", "file"], edit:["edited", "file"], other:["used", "tool"]};
+  if (counts.size === 1 && counts.has("other")) return "Ran " + plural(items.length, "action");
+  const parts = [...counts].map(([k, c]) => words[k][0] + " " + plural(c, words[k][1]));
+  const text = parts.length < 3 ? parts.join(" and ") : parts.slice(0, -1).join(", ") + ", and " + parts.at(-1);
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+export default class Chat extends View {
+  init(_, cx) {
+    const p = props() || {};
+    this.cwd = p.cwd || focused()?.cwd || home();
+    this.space = p.space || focused()?.space;
+    this.slot = p.slot;
+    this.options = {};
+    this.files = [];
+    this.images = [];
+    this.names = {};
+    this.matches = [];
+    this.expanded = {};
+    this.catalog = {};
+    this.generation = 0;
+    this.agent = shared("chat.agent." + this.space) || shared("chat.agent") || "codex";
+    this.input = TextareaState.new({rows:2, placeholder:"Ask anything, @ to mention files, / for commands"});
+    this.input.set_auto_grow(2, 8);
+    this.modelSearch = InputState.new({placeholder: "Search all models and agents…"});
+    this.denyNote = InputState.new({placeholder: "Or tell the agent what to do instead…"});
+    // Enter in the note denies with it; empty, Enter allows.
+    this.denyNote.on("submit", (_, cx) => {
+      const message = this.denyNote.value().trim();
+      this.decide(cx, !message, {message});
+    });
+    this.modelSearch.on("change", (_, cx) => cx.notify());
+    this.scroll = ScrollHandle.new();
+    if (checking()) return;
+    if (p.overlay) {
+      const current = spaces().find(s => s.active);
+      if (current?.machine) notify({title:"Chat is available in local spaces."});
+      else if (current) newTab(current.id, focused()?.cwd || current.folder || home());
+      else run("mod.open", {name:"chat-space"});
+      closeOverlay(p.overlay);
+      return;
+    }
+    this.input.on("change", (_, cx) => this.suggest(cx));
+    this.input.on("submit", (e, cx) => {
+      // Shift+Enter: the textarea has already inserted the newline itself.
+      if (e.shift) return;
+      else {
+        // The textarea has already typed the Enter as a newline; take it back out.
+        const at = this.input.selected_range().end, value = this.input.value();
+        if (value[at - 1] === "\n") {
+          this.input.set_value(value.slice(0, at - 1) + value.slice(at));
+          this.input.set_selected_range({start: at - 1, end: at - 1});
+        }
+        this.submit(cx);
+      }
+    });
+    this.input.on("paste_other", (_, cx) => this.task(cx, async () => {
+      const pasted = await this.call("paste");
+      this.names[pasted] = "Pasted image" + (pasted.match(/\.\w+$/)?.[0] ?? ".png");
+      this.images.push(pasted);
+    }));
+    this.task(cx, async cx => {
+      // init can precede the host's tab snapshot. Focus still belongs to the old
+      // tab then, so identify the new pane by its unique launch name.
+      const marker = "Chat " + this.slot;
+      for (let attempt = 0; attempt < 30 && !this.tab; attempt++) {
+        const list = attempt === 0 ? spaces() : JSON.parse((await exec("herdr-app", ["ls"])).stdout).spaces;
+        const tabs = list.find(s => s.id === this.space)?.tabs || [];
+        const named = tabs.find(t => t.name === marker);
+        const saved = shared("chat.tab." + this.slot);
+        this.tab = named?.id || tabs.find(t => t.id === saved)?.id;
+        if (!this.tab) await cx.sleep(50);
+      }
+      if (!this.tab) throw new Error("Cannot identify this chat tab.");
+      setShared("chat.tab." + this.slot, this.tab);
+      if (!shared("chat.ready." + this.slot)) {
+        this.rename("Chat");
+        setShared("chat.ready." + this.slot, true);
+      }
+      this.restore(await this.call("open", {agent:this.agent, fork:p.fork}));
+      this.publish();
+      this.setCwd(this.chat.cwd || this.cwd, cx);
+      this.loadCatalog(cx);
+    });
+    this.input.focus();
+    cx.spawn(async () => {
+      for (;;) if (await nextCommand() === "focus") this.input.focus();
+    });
+    cx.timer.every(300, cx => {
+      if (this.hidden && this.settled) { this.hidden = false; cx.notify(); }
+      // Layout can finish growing after a chunk lands (the last chunk, the action row and
+      // timestamp appearing): keep following the tail for a few more ticks.
+      if (this.tail > 0) { this.tail--; this.stick = true; cx.notify(); }
+      if (!this.chat || this.busy || this.polling) return;
+      const title = this.currentTitle();
+      if (title && title !== this.observedTitle) {
+        this.observedTitle = title;
+        if (title !== this.chat.title) this.task(cx, async () => {
+          this.chat = await this.call("title", {title});
+        });
+        return;
+      }
+      if (!this.chat.job) return;
+      this.polling = true;
+      const version = this.generation;
+      this.call("state").then(c => {
+        if (version === this.generation) {
+          // The agent may have switched branches during the turn.
+          if (c.cwd && c.cwd !== this.cwd) this.setCwd(c.cwd, cx);
+          else if (this.chat.job && !c.job) this.loadCheckout(cx);
+          // Measured against the previous frame, so a big chunk can't outrun the tolerance.
+          const bottom = this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 160;
+          const ended = Boolean(this.chat.job) && !c.job;
+          this.chat = c;
+          if (bottom) { this.stick = true; this.tail = ended ? 4 : 2; }
+        }
+      }).catch(e => { this.error = String(e); }).finally(() => { this.polling = false; cx.notify(); });
+    });
+  }
+
+  currentTitle() {
+    return spaces().find(s => s.id === this.space)?.tabs.find(t => t.id === this.tab)?.name;
+  }
+  // Tab and sidebar rows read this to show the selected agent's icon.
+  publish() {
+    if (!this.tab || shared("chat.tabagent")?.[this.tab] === this.agent) return;
+    setShared("chat.tabagent", {...shared("chat.tabagent"), [this.tab]: this.agent});
+  }
+  // The chat's folder moves when the agent enters or leaves a worktree. Tell the sidebar
+  // (it places a chat-only space by this) and refresh the folder row.
+  setCwd(cwd, cx) {
+    this.cwd = cwd;
+    if (this.tab) setShared("chat.cwd", {...shared("chat.cwd"), [this.tab]: cwd});
+    this.loadCheckout(cx);
+  }
+  rename(name) { if (this.tab) { this.observedTitle = name; run("tab.rename", {id:this.tab, name}); } }
+  restore(chat) {
+    this.chat = chat; this.stick = true;
+    // Hide the transcript until the jump to the bottom has been laid out, so the
+    // first frame at the top never shows.
+    this.hidden = chat.messages.length > 0; this.settled = false;
+    this.options = {...chat.options};
+    this.agent = chat.agent;
+    this.files = []; this.images = []; this.matches = []; this.edit = null;
+    this.menu = null; this.confirm = null; this.expanded = {};
+    this.input.set_value("");
+    if (chat.title !== "Chat" && this.currentTitle() === "Chat") this.rename(chat.title);
+  }
+  async call(action, payload = {}) {
+    const liveTabs = ["search","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;
+    const result = await exec("python3", ["-B", appHome() + "/mods/chat/bridge.py", action,
+      JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, ...payload})]);
+    if (result.code) throw new Error(result.stderr.trim() || action + " failed");
+    return JSON.parse(result.stdout);
+  }
+  task(cx, work) {
+    if (this.busy) return;
+    this.busy = true; this.error = ""; this.generation++;
+    cx.spawn(async cx => {
+      try { await work(cx); }
+      catch (e) { this.error = String(e.message || e); }
+      finally { this.busy = false; cx.notify(); }
+    });
+  }
+  async close() {
+    if (this.slot && !checking()) await this.call("close");
+  }
+  // "Main checkout" or the linked worktree's name for a git folder; null outside git.
+  loadCheckout(cx) {
+    cx.spawn(async cx => {
+      try {
+        const out = await exec("git", ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"], {cwd: this.cwd});
+        const [dir, common] = out.stdout.trim().split("\n");
+        if (out.code === 0 && dir && common) this.checkout = dir === common ? "Main checkout" : dir.split("/").pop();
+        const head = await exec("git", ["rev-parse", "--abbrev-ref", "HEAD"], {cwd: this.cwd});
+        this.branch = head.code === 0 ? head.stdout.trim() : null;
+        // A detached HEAD reads "HEAD"; show the commit instead.
+        if (this.branch === "HEAD") this.branch = (await exec("git", ["rev-parse", "--short", "HEAD"], {cwd: this.cwd})).stdout.trim();
+      } catch (e) { this.checkout = null; this.branch = null; }
+      cx.notify();
+    });
+  }
+  loadCatalog(cx, agent = this.agent) {
+    if (this.catalog[agent]) return;
+    cx.spawn(async cx => {
+      try { this.catalog[agent] = await this.call("catalog", {agent}); }
+      catch (e) { this.error = String(e.message || e); }
+      cx.notify();
+    });
+  }
+  commands() {
+    return [...new Set(["resume", "clear", "model", "effort", "permissions", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
+  }
+  suggest(cx) {
+    const value = this.input.value();
+    const version = this.suggestionVersion = (this.suggestionVersion || 0) + 1;
+    this.menu = null; this.matches = []; this.choice = 0;
+    const mention = value.match(/(?:^|\s)@([^\s]*)$/);
+    const history = /^\/resume(?:\s|$)/.test(value);
+    if (mention || history) {
+      const query = history ? value.slice(7).trim() : mention[1];
+      cx.timer.after(140, cx => {
+        if (version !== this.suggestionVersion) return;
+        this.call(history ? "search" : "files", {query}).then(rows => {
+          if (version !== this.suggestionVersion) return;
+          this.menu = history ? "history" : "files";
+          this.matches = rows;
+          cx.notify();
+        }).catch(e => { if (version === this.suggestionVersion) { this.error = String(e); cx.notify(); } });
+      });
+    } else if (/^\/[^\s]*$/.test(value)) {
+      this.menu = "commands";
+      this.matches = this.commands().filter(s => s.startsWith(value.slice(1)));
+    }
+    cx.notify();
+  }
+  select(item, cx) {
+    if (this.menu === "history") return this.resume(item, false, cx);
+    if (this.menu === "commands") {
+      if (item === "clear") return this.clear(cx);
+      if (["model","effort","permissions"].includes(item)) {
+        this.input.set_value("");
+        this.menu = item === "permissions" ? "permission" : item;
+      } else {
+        this.input.set_value("/" + item + " ");
+        this.suggest(cx);
+      }
+    } else if (this.menu === "files") {
+      if (!this.files.includes(item)) this.files.push(item);
+      this.input.set_value(this.input.value().replace(/@[^\s]*$/, "@" + item + " "));
+      this.suggest(cx);
+    } else if (this.menu === "agent") {
+      this.agent = item; this.options = {}; this.menu = null; this.publish(); this.loadCatalog(cx);
+    } else {
+      this.options[this.menu] = item === "Default" ? null : item;
+      if (this.menu === "model") this.options.effort = null;
+      this.menu = null;
+    }
+    this.input.focus(); cx.notify();
+  }
+  clear(cx) {
+    this.input.set_value(""); this.menu = null; this.matches = [];
+    this.task(cx, async () => {
+      const c = await this.call("clear", {agent:this.agent});
+      this.restore(c);
+      this.rename(c.title);
+      this.input.focus();
+    });
+  }
+  resume(item, confirmed, cx) {
+    this.task(cx, async () => {
+      const c = await this.call("resume", {id:item.id, confirmed});
+      if (c.confirmation) { this.confirm = item; return; }
+      this.restore(c);
+      this.loadCatalog(cx);
+      this.rename(c.title);
+    });
+  }
+  // Answer the pending permission request: allow, allow for the session, or deny (with a message).
+  decide(cx, allow, extra = {}) {
+    const a = this.chat?.approval;
+    if (!a || "allow" in a) return;
+    this.denyNote.set_value("");
+    this.task(cx, async () => { this.chat = await this.call("approve", {token:a.token, allow, ...extra}); });
+  }
+  stop(cx) { this.task(cx, async () => { this.chat = await this.call("stop"); }); }
+  menuKey(event, cx) {
+    // The textarea treats Cmd+X as cut, so the global cmd-x (pane.close) never
+    // reaches the host while a chat tab is focused. Close the tab ourselves.
+    if (event.key === "x" && event.modifiers?.platform && !event.modifiers?.shift && !event.modifiers?.alt && this.tab) {
+      run("tab.close", {id: this.tab});
+      cx.stop_propagation();
+      return;
+    }
+    // The host's tab.new has no folder for a chat pane (no terminal), so it falls back to
+    // the space's folder. Open the terminal tab in this chat's own folder instead.
+    if (event.key === "t" && event.modifiers?.platform && !event.modifiers?.shift && !event.modifiers?.alt && this.space) {
+      run("tab.new", {space: this.space, folder: this.cwd});
+      cx.stop_propagation();
+      return;
+    }
+    if (event.key === "escape" && this.chat?.approval && !("allow" in this.chat.approval)) {
+      this.decide(cx, false);
+      cx.stop_propagation();
+      return;
+    }
+    if (!this.menu && !this.confirm) {
+      if (event.key === "escape" && this.chat?.job) { this.stop(cx); cx.stop_propagation(); }
+      return;
+    }
+    if (event.key === "escape") {
+      this.menu = null;
+      this.confirm = null;
+    } else if (this.menu && ["up", "down"].includes(event.key)) {
+      const count = this.choices().length;
+      if (!count) return;
+      this.choice = ((this.choice || 0) + (event.key === "up" ? count - 1 : 1)) % count;
+    } else return;
+    cx.stop_propagation();
+    cx.notify();
+  }
+
+  submit(cx) {
+    if (!this.chat || this.busy || this.confirm) return;
+    const value = this.input.value().trim();
+    if (/^\/clear\s*$/.test(value)) return this.clear(cx);
+    if (/^\/resume(?:\s|$)/.test(value)) {
+      if (this.menu === "history" && this.matches.length) this.select(this.matches[this.choice] || this.matches[0], cx);
+      else this.suggest(cx);
+      return;
+    }
+    if (this.menu && this.menu !== "history") {
+      const choices = this.choices();
+      if (choices.length) {
+        this.select(choices[this.choice || 0] || choices[0], cx);
+        return;
+      }
+    }
+    if (!value && !this.images.length && !this.files.length) return;
+    const payload = {text:value, images:[...this.images], imageNames:this.names, files:[...this.files], agent:this.agent,
+      options:{...this.options}, edit:this.edit};
+    this.task(cx, async () => {
+      const first = !this.chat.messages.length;
+      this.chat = await this.call("send", payload);
+      setShared("chat.agent", this.agent); setShared("chat.agent." + this.space, this.agent);
+      if (first && this.currentTitle() === "Chat") this.rename(this.chat.title);
+      this.input.set_value(""); this.images = []; this.files = []; this.edit = null;
+      this.stick = true;
+    });
+  }
+  choices() {
+    const claude = this.agent === "claude";
+    const catalog = this.catalog[this.agent];
+    const models = catalog?.models || {};
+    switch (this.menu) {
+      case "agent": return ["codex","claude"];
+      case "model": return ["Default", ...Object.keys(models).filter(m => m !== "default")];
+      case "effort": return ["Default", ...(models[this.options.model || catalog?.default] || [])];
+      case "permission": return MODES.map(m => m.key);
+      default: return this.matches;
+    }
+  }
+  // Orca-style action group, shown where the actions happened in the reply: a dim
+  // "Ran N commands ✓" header folding one-line rows; a lone action is just its row.
+  actions(items, key, running) {
+    const t = theme(), mono = settings().font_family, dim = t.dim;
+    const icon = (file, size = 16) => svg("mods/chat/" + file).size(size).flex_none();
+    const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "file-edit.svg" : k === "read" ? "eye.svg" : "tool.svg";
+    const tail = () => running ? div().text_size(12).frames(["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"], 90) : icon("check.svg", 14);
+    const title = (d, inline) => {
+      if (!d.label) return div().min_w(0).text_size(14).truncate().child(oneLine(d));
+      const el = h_flex().gap(8).items_center().min_w(0).text_size(14)
+        .child(div().text_color(dim).flex_none().child(d.label))
+        .child(div().min_w(0).truncate().text_color(t.foreground).child(d.name));
+      if (d.kind === "edit") {
+        if (d.added) el.child(div().text_color(t.ansi2).flex_none().child("+" + d.added));
+        if (d.removed) el.child(div().text_color(t.ansi1).flex_none().child("-" + d.removed));
+        if (inline) el.child(inline);
+      }
+      return el;
+    };
+    const oneLine = d => d.title.split("\n")[0] + (d.title.includes("\n") ? "…" : "");
+    const detail = (d, k) => {
+      const block = (id, body) => div().id(id).w_full().rounded(10).border_1().border_color(t.border)
+        .bg(t.surface).px(14).py(10).font_family(mono).text_size(13).overflow_hidden().child(body);
+      const full = this.expanded["f" + k];
+      const lines = d.output.split("\n");
+      const long = lines.length > OUTPUT_LINES;
+      const body = v_flex().gap(6).pl(4).pb(6);
+      if (d.kind === "edit") {
+        const lines = v_flex().gap(0);
+        for (const l of (d.diff || []).slice(0, 400)) lines.child(div().min_h(18)
+          .text_color(l[0] === "+" ? t.ansi2 : l[0] === "-" ? t.ansi1 : t.dim).child(l || " "));
+        return body.child(block("diff-" + k, d.diff?.length ? lines : "No changes recorded"));
+      }
+      if (d.code) body.child(block("code-" + k, d.code));
+      if (d.output) {
+        body.child(block("out-" + k, long && !full ? lines.slice(0, OUTPUT_LINES).join("\n") : d.output));
+        if (long) body.child(div().id("more-" + k).px(8).py(4).text_size(13).text_color(t.muted).cursor_pointer()
+          .hover(s => s.text_color(t.foreground))
+          .on_click((_, cx) => { this.expanded["f" + k] = !full; cx.notify(); })
+          .child(full ? "Show less" : "Show full output"));
+      } else if (!d.code) body.child(div().text_size(13).text_color(dim).child("No output"));
+      return body;
+    };
+    const row = (d, k, trailing) => {
+      const shown = this.expanded[k];
+      return h_flex().id("tool-" + k).gap(10).items_center().py(4).cursor_pointer().w_full()
+        .text_color(dim).hover(s => s.text_color(t.foreground)).rounded(6)
+        .on_click((_, cx) => { this.expanded[k] = !shown; cx.notify(); })
+        .child(icon(kindIcon(d.kind)))
+        .child(title(d))
+        .child(trailing());
+    };
+    const group = v_flex().gap(4).w_full();
+    if (items.length === 1) {
+      const k = key + "-0", d = items[0];
+      group.child(row(d, k, tail));
+      if (this.expanded[k]) group.child(v_flex().ml(8).pl(14).border_l(1).border_color(t.border).child(detail(d, k)));
+      return group;
+    }
+    const open = this.expanded["g" + key];
+    const kinds = new Set(items.map(d => d.kind));
+    const headIcon = kinds.size === 1 && kinds.has("command") ? "terminal.svg" : kinds.size === 1 && kinds.has("other") ? "tool.svg" : "wrench.svg";
+    group.child(h_flex().id("tools-" + key).gap(8).items_center().py(2).cursor_pointer().text_color(dim)
+      .hover(s => s.text_color(t.foreground))
+      .on_click((_, cx) => { this.expanded["g" + key] = !open; cx.notify(); })
+      .child(icon(headIcon))
+      .child(div().text_size(14).child(groupLabel(items)))
+      .child(tail()));
+    if (!open) return group;
+    const list = v_flex().gap(2).ml(8).pl(14).border_l(1).border_color(t.border);
+    items.forEach((d, n) => {
+      const k = key + "-" + n, shown = this.expanded[k];
+      const chevron = div().text_color(dim).child(icon(shown ? "chevron-down.svg" : "chevron-right.svg"));
+      list.child(h_flex().id("tool-" + k).gap(10).items_center().py(4).cursor_pointer().w_full()
+        .text_color(t.foreground).hover(s => s.bg(t.hover)).rounded(6)
+        .on_click((_, cx) => { this.expanded[k] = !shown; cx.notify(); })
+        .child(div().text_color(dim).child(icon(kindIcon(d.kind))))
+        .child(d.kind === "edit" ? title(d, chevron) : div().flex_1().min_w(0).child(title(d)))
+        .when(d.kind === "edit", el => el.child(div().flex_1())
+          .child(div().id("copy-" + k).p(2).rounded(4).text_color(dim).hover(s => s.text_color(t.foreground))
+            .tooltip("Copy path").on_click((_, cx) => { cx.stop_propagation(); cx.write_to_clipboard(d.path || d.title); })
+            .child(icon("copy.svg"))))
+        .when(d.kind !== "edit", el => el.child(div().text_color(dim).child(chevron))));
+      if (shown) list.child(detail(d, k));
+    });
+    return group.child(list);
+  }
+  reply(m, i) {
+    const t = theme();
+    const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
+    if (m.role === "user") {
+      box.child(div().self_end().max_w(860).rounded(10).bg(t.hover).px(14).py(10).child(m.text));
+      for (const f of m.files || []) box.child(div().self_end().text_size(11).text_color(t.dim).child(f));
+      for (const f of m.images || []) box.child(h_flex().self_end().gap(5).items_center().text_size(11).text_color(t.dim)
+        .child(svg("mods/chat/image.svg").size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
+    } else {
+      // Actions sit where they happened: slice the text at each action's recorded
+      // position and put consecutive actions into one group.
+      const live = this.chat.job && i === this.chat.messages.length - 1;
+      const tools = Object.values(m.tools || {}), groups = [];
+      for (const tool of tools) {
+        const pos = Math.min(tool.pos || 0, m.text.length), last = groups.at(-1);
+        if (last && last.pos === pos) last.items.push(describeTool(tool));
+        else groups.push({pos, items:[describeTool(tool)]});
+      }
+      const markdown = (text, id) => {
+        // Preserve whole Markdown blocks for the native renderer; add copy buttons at fenced blocks.
+        text.split(/(^`{3,}[^\n]*\n[\s\S]*?^`{3,}[ \t]*(?=\n|$))/gm).forEach((s, j) => {
+          if (!s.trim()) return;
+          box.child(TextView.markdown("msg-" + id + "-" + j, s).font_family(FONT).raw_html(false).selectable(true)
+            .on_link_click((url,cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }));
+          if (j % 2) box.child(button("Copy code", cx => cx.write_to_clipboard(s.replace(/^[^\n]*\n/, "").replace(/\n?`{3,}[ \t]*$/, "")), "copy-" + id + "-" + j));
+        });
+      };
+      let from = 0;
+      groups.forEach((g, n) => {
+        markdown(m.text.slice(from, g.pos), i + "-" + n);
+        box.child(this.actions(g.items, i + "-" + n, live && n === groups.length - 1 && g.pos >= m.text.trimEnd().length));
+        from = g.pos;
+      });
+      markdown(m.text.slice(from), i + "-end");
+    }
+    const running = m.role === "assistant" && this.chat.job && !this.chat.approval && i === this.chat.messages.length - 1;
+    if (running && (m.status || !m.text)) {
+      box.child(h_flex().gap(8).items_center().text_size(13).text_color(t.dim)
+        .child(div().w(14).frames(["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"], 90))
+        .child(div().child(m.status || "Waiting for " + nameOf(this.agent) + "…")));
+    }
+    // Hover actions, in order: copy, fork, timestamp (the user's also gets rewind).
+    const icon = (id, file, tip, fn) => div().id(id + i).p(4).rounded(6).cursor_pointer().text_color(t.dim)
+      .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+      .on_click((_, cx) => fn(cx)).child(svg("mods/chat/" + file).size(16));
+    const user = m.role === "user";
+    const when = m.at ? new Date(m.at) : null;
+    const row = h_flex().items_center().gap(4).opacity(this.hovered === i ? 1 : 0);
+    if (user) row.self_end();
+    if (user || m.text) row.child(icon(user ? "copy-user-" : "copy-reply-", "copy.svg", user ? "Copy message" : "Copy reply", cx => cx.write_to_clipboard(m.text)));
+    row.child(icon("fork-", "fork.svg", "Fork from here", () => newTab(this.space, this.cwd, {id:this.chat.id, index:i})));
+    if (when) row.child(div().id("when-" + i).px(4).text_size(12).text_color(t.dim)
+      .tooltip(clock(when, true)).child(clock(when)));
+    if (user && !this.chat.job) row.child(icon("rewind-", "rewind.svg", "Rewind to here", cx => {
+      this.edit = i; this.files = [...(m.files || [])]; this.images = [...(m.images || [])];
+      this.names = Object.fromEntries((m.images || []).map((p, n) => [p, m.imageNames?.[n] ?? "Pasted image"]));
+      this.input.set_value(m.text); this.input.focus(); cx.notify();
+    }));
+    box.id("msg-box-" + i).on_hover((h, cx) => {
+      if (h) this.hovered = i; else if (this.hovered === i) this.hovered = null;
+      cx.notify();
+    });
+    return box.child(row);
+  }
+  render() {
+    const t = theme(), c = this.chat;
+    const tabFocused = this.tab != null && focused()?.tab === this.tab;
+    if (tabFocused && !this.tabFocused) this.input.focus();
+    this.tabFocused = tabFocused;
+    const root = v_flex().size_full().min_h(0).font_family(FONT).bg(t.background).text_color(t.foreground).text_size(14)
+      .on_key_down((e,cx) => this.menuKey(e, cx))
+      .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
+    const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
+      .track_scroll(this.scroll).px(24).py(12).gap(8);
+    (c?.messages || []).forEach((m,i) => transcript.child(this.reply(m,i)));
+    transcript.child(div().id("chat-end").h(1).flex_none());
+    // Request the scroll while rendering so it targets the children just built,
+    // not the previous frame's.
+    if (this.stick) { this.stick = false; this.settled = true; this.scroll.scroll_to_item((c?.messages || []).length); }
+    if (this.hidden) transcript.opacity(0);
+    root.child(div().relative().flex_1().min_h(0).child(transcript));
+    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1().border_color(t.border).bg(t.hover);
+    // Menus and popovers float above the composer instead of pushing its content down.
+    const floating = [], pops = {};
+    if (this.error || c?.error) composer.child(div().text_color(t.foreground).child(this.error || c.error));
+    if (this.confirm) composer.child(h_flex().gap(6).child("Stop the current turn and switch chats?")
+      .child(button("Cancel", cx => { this.confirm = null; cx.notify(); }))
+      .child(button("Stop and switch", cx => this.resume(this.confirm, true, cx))));
+    let approvalBox = null;
+    if (c?.approval && !("allow" in c.approval)) {
+      const a = c.approval, d = a.details || {};
+      if (this.approvalToken !== a.token) { this.approvalToken = a.token; this.denyNote.set_value(""); this.denyNote.focus(); }
+      const title = !a.name.includes("/") && a.name !== "applyPatchApproval" && a.name !== "execCommandApproval" ? a.name
+        : /fileChange|applyPatch/.test(a.name) ? "file changes" : /permissions/.test(a.name) ? "extra permissions" : "command";
+      const command = Array.isArray(d.command) ? d.command.join(" ") : (d.command ?? d.file_path ?? d.path ?? d.url ?? d.pattern);
+      const body = command ?? (Object.keys(d).length ? JSON.stringify(d, null, 2) : "");
+      const note = d.description ?? d.reason;
+      const pill = (id, label, fn) => div().id(id).px(12).py(6).rounded(8).bg(t.raised).cursor_pointer().text_size(13)
+        .hover(s => s.bg(t.selected)).on_click((_, cx) => fn(cx)).child(label);
+      approvalBox = v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden()
+        .child(v_flex().p(14).gap(10)
+          .child(h_flex().justify_between().items_center()
+            .child(h_flex().items_center().gap(10).text_size(14)
+              .child(div().text_color(t.muted).child(svg("mods/chat/shield-question.svg").size(16).flex_none()))
+              .child(div().child("Allow " + title + "?")))
+            .child(div().id("approval-close").p(4).rounded(6).cursor_pointer().text_color(t.muted)
+              .hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip("Deny")
+              .on_click((_, cx) => this.decide(cx, false)).child(svg("mods/chat/close.svg").size(16))))
+          .when(Boolean(note), el => el.child(div().text_size(13).text_color(t.dim).child(note)))
+          .when(Boolean(body), el => el.child(div().id("permission-detail").max_h(180).overflow_y_scroll()
+            .font_family(settings().font_family).text_size(13).child(body))))
+        .child(div().h(1).bg(t.border))
+        .child(h_flex().px(14).py(8).gap(6).items_center()
+          .child(Input.new(this.denyNote).flex_1().text_size(13))
+          .child(div().id("approval-deny").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
+            .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false, {message: this.denyNote.value().trim()})).child("Deny"))
+          .child(pill("approval-session", "Allow for this session", cx => this.decide(cx, true, {session: true})))
+          .child(h_flex().id("approval-allow").px(12).py(6).gap(12).items_center().rounded(8).border(2).border_color(t.foreground)
+            .cursor_pointer().text_size(13).hover(s => s.bg(t.raised)).on_click((_, cx) => this.decide(cx, true))
+            .child(div().child("Allow"))
+            .child(div().px(6).rounded(4).bg(t.raised).text_color(t.muted).child("↵"))));
+    }
+    if (this.menu === "model-picker") {
+      const locked = Boolean(c?.messages.length);
+      const agents = locked ? [this.agent] : ["codex", "claude"];
+      const pic = a => image(a === "claude" ? "mods/chat/claude-star.svg" : "icons/" + a + ".svg");
+      const catalog = this.catalog[this.agent];
+      const selectedModel = this.options.model || catalog?.default;
+      const query = this.modelSearch.value().toLowerCase();
+      // A search spans every agent that can still be chosen; otherwise the rail's agent.
+      const rows = (query ? agents : [this.agent]).flatMap(a =>
+        Object.keys(this.catalog[a]?.models || {}).filter(m => m !== "default" && (!query || m.toLowerCase().includes(query) || a.includes(query))).map(m => ({a, m})));
+      const picker = v_flex().id("model-picker-panel").font_family(FONT).w(340).bg(t.background).rounded(8).border(1).border_color(t.border).overflow_hidden();
+      picker.child(
+        h_flex().px(12).py(9).gap(8).items_center().border_b(1).border_color(t.border)
+          .child(div().text_size(14).text_color(t.dim).child("⌕"))
+          .child(Input.new(this.modelSearch).flex_1().text_size(14))
+      );
+      const rail = v_flex().p(6).gap(4).border_r(1).border_color(t.border).flex_none();
+      for (const a of agents) rail.child(
+        div().id("rail-" + a).size(36).rounded(8).flex().items_center().justify_center().cursor_pointer()
+          .when(a === this.agent, el => el.bg(t.selected))
+          .hover(s => s.bg(t.hover))
+          .on_click((_, cx) => {
+            if (a !== this.agent) { this.agent = a; this.options = {}; this.publish(); this.loadCatalog(cx); }
+            cx.notify();
+          })
+          .child(pic(a).w(20).h(20))
+      );
+      const list = v_flex().id("model-list").flex_1().min_w(0).max_h(240).overflow_y_scrollbar();
+      if (!catalog && !query) list.child(div().px(12).py(10).text_size(14).text_color(t.dim).child("Loading…"));
+      for (const {a, m} of rows) {
+        const sel = a === this.agent && selectedModel === m;
+        list.child(
+          h_flex().id("mpick-" + a + "-" + m).px(14).py(10).gap(10).cursor_pointer().items_center()
+            .hover(s => s.bg(t.hover))
+            .when(sel, el => el.bg(t.selected))
+            .on_click((_, cx) => {
+              if (a !== this.agent) { this.agent = a; this.publish(); }
+              this.options = {...this.options, model: m};
+              const efforts = this.catalog[a]?.models?.[m] || [];
+              if (!efforts.includes(this.options.effort)) this.options.effort = null;
+              cx.notify();
+            })
+            .when(Boolean(query), el => el.child(pic(a).w(16).h(16).flex_none()))
+            .child(div().flex_1().text_size(14).child(m))
+            .when(sel, el => el.child(div().text_size(13).text_color(t.foreground).child("✓")))
+        );
+      }
+      if (!rows.length && (catalog || query)) list.child(div().px(12).py(10).text_size(14).text_color(t.dim).child("No models found"));
+      picker.child(h_flex().items_start().child(rail).child(list));
+      const effortList = catalog?.models?.[selectedModel] || [];
+      if (effortList.length) {
+        // A stepped track: one stop per effort, the thumb sits on the chosen one.
+        const stops = [null, ...effortList];
+        const at = Math.max(0, stops.indexOf(this.options.effort ?? null));
+        const track = h_flex().relative().h(26).w(190).rounded(13).bg(t.raised).items_center();
+        stops.forEach((e, i) => track.child(
+          div().id("eff-" + (e || "def")).flex_1().h_full().flex().items_center().justify_center().cursor_pointer()
+            .on_click((_, cx) => { this.options.effort = e; cx.notify(); })
+            .child(i === at ? div().size(20).rounded(10).bg(t.foreground) : div().size(5).rounded(3).bg(t.dim))
+        ));
+        picker.child(h_flex().px(14).py(9).gap(14).items_center().border_t(1).border_color(t.border)
+          .child(div().w(52).text_size(13).child(at ? shortEffort(stops[at]) : "Default"))
+          .child(track));
+      }
+      pops.model = picker;
+    } else if (this.menu === "permission") {
+      const current = modeOf(this.options.permission).key;
+      const pop = v_flex().id("permission-menu").font_family(FONT).w(280).p(6).rounded(10).border(1).border_color(t.border).bg(t.background);
+      for (const m of MODES) {
+        const color = m.warn ? "#e5b73b" : t.foreground;
+        pop.child(h_flex().id("perm-" + m.key).h(36).px(10).gap(12).rounded(6).items_center().cursor_pointer()
+          .hover(s => s.bg(t.hover)).text_color(color).text_size(14)
+          .on_click((_, cx) => this.select(m.key, cx))
+          .child(div().size(8).flex_none().child(m.key === current ? div().size(8).rounded(4).bg(t.foreground) : div()))
+          .child(svg("mods/chat/" + m.icon).size(18).flex_none())
+          .child(div().child(m.label)));
+      }
+      pops.permission = pop;
+    } else if (this.menu) {
+      const list = v_flex().id("chat-options").font_family(FONT).bg(t.background).rounded(8).border(1).border_color(t.border).max_h(180).overflow_y_scrollbar();
+      for (const [index, item] of this.choices().entries()) {
+        const label = this.menu === "history" ? nameOf(item.agent) + " · " + item.title :
+          this.menu === "agent" ? nameOf(item) : this.menu === "commands" ? "/" + item : item;
+        list.child(button(label, cx => this.select(item, cx), "option-" + (item.id || item))
+          .when(index === (this.choice || 0), el => el.bg(t.hover)));
+      }
+      if (this.menu === "history" && !this.matches.length) list.child(div().child("No matching conversations"));
+      floating.push(list);
+    }
+    if (c?.context) {
+      const {used, max, categories} = c.context;
+      const green = "#2ea043";
+      const row = (name, value, color) => h_flex().justify_between().child(div().text_color(color || t.foreground).child(name))
+        .child(div().text_color(color || t.dim).child(value));
+      const panel = v_flex().font_family(FONT).w(340).p(16).gap(6).rounded(10).border(1).border_color(t.border).bg(t.background).text_size(14);
+      panel.child(h_flex().justify_between().items_center().child(div().text_size(16).child("Context"))
+        .child(div().text_color(t.dim).child(kilo(used) + "/" + kilo(max))));
+      panel.child(div().w_full().h(8).rounded(4).bg(t.border).overflow_hidden()
+        .child(div().h(8).w(Math.max(2, Math.round(308 * Math.min(1, used / max)))).rounded(4).bg(green)));
+      if (categories.length) {
+        const free = categories.find(k => k.kind === "free"), buffer = categories.find(k => k.kind === "buffer");
+        const used_ = categories.filter(k => k.kind === "used").sort((a, b) => b.tokens - a.tokens);
+        const list = v_flex().gap(4).mt(6);
+        for (const k of [free, buffer, ...used_]) if (k) list.child(row(k.name, percent(k.tokens, max)));
+        panel.child(list);
+        const deferred = categories.filter(k => k.kind === "deferred");
+        if (deferred.length) {
+          panel.child(div().h(1).bg(t.border).my(8));
+          panel.child(div().text_size(13).text_color(t.dim).child("Loaded on demand. Not counted in the used total."));
+          for (const k of deferred) panel.child(row(k.name, kilo(k.tokens), t.dim));
+        }
+      }
+      pops.context = panel;
+    }
+    if (this.edit != null) composer.child(button("Editing message · Cancel", cx => {
+      this.edit = null; this.input.set_value(""); this.images = []; this.files = []; cx.notify();
+    }));
+    for (const group of [this.images,this.files]) group.forEach((s,i) =>
+      composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
+    composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
+    const controls = h_flex().items_center().gap(4);
+    // Popups live in the host's overlay layer (Popover), above everything in the window,
+    // pinned above their trigger. The open state is this.menu, so select() closes them.
+    const popover = (key, trigger, content, anchor) => Popover.new("pop-" + key).open(this.menu === key).anchor(anchor)
+      .on_open_change((open, cx) => {
+        if (open) {
+          this.menu = key; this.choice = 0;
+          if (key === "model-picker") {
+            this.modelSearch.set_value(""); this.modelSearch.focus();
+            for (const a of ["codex", "claude"]) this.loadCatalog(cx, a);
+          }
+        } else if (this.menu === key) this.menu = null;
+        cx.notify();
+      })
+      .trigger(trigger).content(content ?? div());
+    const toggle = (label, menu) => button(label, cx => { this.menu = this.menu === menu ? null : menu; this.choice = 0; cx.notify(); });
+    controls.child(div().id("attach").size(28).rounded(6).flex().items_center().justify_center().cursor_pointer()
+      .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Attach file")
+      .on_click((_, cx) => this.task(cx, async () => {
+        this.images.push(...((await pickFiles({prompt:"Attach image",multiple:true})) || []).filter(imagePath));
+      }))
+      .child(svg("mods/chat/plus.svg").size(18).flex_none()));
+    const mode = modeOf(this.options.permission);
+    controls.child(popover("permission", div().id("permission-trigger").size(28).rounded(6).flex().items_center().justify_center().cursor_pointer()
+      .text_color(mode.warn ? "#e5b73b" : t.muted).hover(s => s.bg(t.hover).text_color(mode.warn ? "#e5b73b" : t.foreground)).tooltip(mode.label)
+      .when(this.menu === "permission", el => el.bg(t.hover))
+      .child(svg("mods/chat/" + mode.icon).size(18).flex_none()), pops.permission, "bottom_left"))
+      .child(div().flex_1());
+    const catalog = this.catalog[this.agent];
+    const selectedModel = this.options.model || catalog?.default;
+    const effortLabel = shortEffort(this.options.effort);
+    controls.child(popover("model-picker",
+      h_flex().id("model-trigger").gap(5).px(8).py(4).rounded(6).items_center()
+        .border(1).border_color(t.border).cursor_pointer()
+        .hover(s => s.bg(t.hover))
+        .when(this.menu === "model-picker", el => el.bg(t.hover))
+        .child(image(this.agent === "claude" ? "mods/chat/claude-star.svg" : "icons/" + this.agent + ".svg").w(14).h(14).flex_none())
+        .child(div().text_size(12).text_color(t.foreground).child(selectedModel || "Model"))
+        .when(effortLabel, el => el.child(div().text_size(11).text_color(t.dim).child(effortLabel)))
+        .child(div().text_size(10).text_color(t.muted).child("⌄"))
+    , pops.model, "bottom_right"));
+    if (c?.context) {
+      const fill = Math.min(1, c.context.used / c.context.max);
+      controls.child(div().ml(8).child(HoverCard.new("context-hover").anchor("bottom_right").open_delay(150)
+        .trigger(div().id("context-meter").h(28).flex().items_center().cursor_pointer()
+          .child(div().w(44).h(6).rounded(3).bg(t.border).overflow_hidden()
+            .child(div().h(6).w(Math.max(2, Math.round(44 * fill))).rounded(3).bg("#2ea043"))))
+        .content(pops.context)));
+    }
+    // GitHub green once there is something to send (queued while a turn runs); a stop
+    // square while a turn runs and nothing is typed; flat and inert otherwise.
+    const ready = Boolean(this.input.value().trim() || this.images.length || this.files.length);
+    const stopping = Boolean(c?.job) && !ready;
+    controls.child(div().id("send").ml(c?.context ? 4 : 8).size(36).rounded_full().flex_none().flex().items_center().justify_center()
+      .bg(ready ? "#2ea043" : t.raised).text_color(ready ? "#ffffff" : stopping ? t.foreground : t.dim)
+      .tooltip(stopping ? "Stop" : c?.job ? "Queue" : "Send")
+      .when(ready || stopping, el => el.cursor_pointer().hover(s => s.bg(ready ? "#3fb950" : t.hover))
+        .on_click((_, cx) => stopping ? this.stop(cx) : this.submit(cx)))
+      .child(svg("mods/chat/" + (stopping ? "stop" : "arrow-up") + ".svg").size(stopping ? 16 : 18).flex_none()));
+    if (c?.queue.length) composer.child(div().text_size(12).text_color(t.dim).child(c.queue.length + " queued"));
+    // Same 24px gutter and 1080px column as the transcript.
+    if (floating.length) composer.child(v_flex().absolute().bottom("100%").left(0).right(0).pb(6).gap(6).children(floating));
+    const folder = h_flex().items_center().gap(6).px(4).text_size(12).text_color(t.dim)
+      .child(svg("mods/chat/folder.svg").size(14).flex_none())
+      .child(div().min_w(0).truncate().child(((this.cwd || "").split("/").filter(Boolean).pop() || "/")
+        + (this.checkout ? " · " + this.checkout : "")))
+      .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
+        .child(svg("mods/chat/branch.svg").size(14).flex_none())
+        .child(div().min_w(0).truncate().child(this.branch))));
+    return root.child(h_flex().w_full().px(24).pb(14).justify_center()
+      .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
+  }
+}

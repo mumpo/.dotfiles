@@ -1,0 +1,95 @@
+"""Read native CLI histories without changing the agents' files."""
+import json
+import os
+import re
+import sqlite3
+from pathlib import Path
+
+CODEX = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex"))
+CLAUDE = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+
+
+def records(path):
+    try:
+        with path.open() as stream:
+            for line in stream:
+                try:
+                    yield json.loads(line)
+                except ValueError:
+                    continue
+    except (OSError, UnicodeError):
+        return
+
+
+def native_files(cwd):
+    databases = sorted(CODEX.glob("state_*.sqlite"), reverse=True)
+    if databases:
+        db = sqlite3.connect(databases[0].as_uri() + "?mode=ro", uri=True)
+        try:
+            for sid, path, title in db.execute(
+                "SELECT id,rollout_path,title FROM threads WHERE cwd=? AND archived=0 ORDER BY updated_at DESC", (cwd,)
+            ):
+                yield "codex", sid, Path(path), title
+        finally:
+            db.close()
+    directory = CLAUDE / "projects" / re.sub(r"[^a-zA-Z0-9]", "-", cwd)
+    for path in directory.glob("*.jsonl"):
+        yield "claude", path.stem, path, ""
+
+
+def transcript(agent, path, cwd):
+    messages = []
+    title = ""
+    turn = session = None
+    for entry in records(path):
+        kind = entry.get("type")
+        if agent == "codex":
+            data = entry.get("payload", {})
+            if kind == "session_meta":
+                session = data.get("id")
+            elif kind == "turn_context" or (kind == "event_msg" and data.get("type") == "task_started"):
+                turn = data.get("turn_id", turn)
+            if kind != "event_msg" or data.get("type") not in ("user_message", "agent_message"):
+                continue
+            role = "user" if data["type"] == "user_message" else "assistant"
+            body = data.get("message", "")
+        else:
+            if entry.get("cwd") and os.path.realpath(entry["cwd"]) != cwd:
+                return [], ""
+            if kind == "custom-title":
+                title = entry.get("customTitle", "")
+            if kind not in ("user", "assistant") or entry.get("isMeta") or entry.get("isSidechain"):
+                continue
+            role = kind
+            session, turn = entry.get("sessionId"), entry.get("uuid")
+            body = entry.get("message", {}).get("content", "")
+            if isinstance(body, list):
+                body = "\n".join(b.get("text", "") for b in body if b.get("type") == "text")
+        if body:
+            message = {"role": role, "text": body}
+            if role == "assistant" and session and turn:
+                message["checkpoint"] = {"session":session, "turn":turn}
+            messages.append(message)
+    return messages, title
+
+
+def native_commands(agent, cwd):
+    roots = [Path(cwd) / ".claude", CLAUDE] if agent == "claude" else [Path(cwd) / ".agents", CODEX, Path.home() / ".agents"]
+    commands = {}
+    for root in roots:
+        for path in (root / "skills").glob("*/SKILL.md"):
+            commands.setdefault(path.parent.name, str(path.absolute()))
+        if agent == "claude":
+            for path in (root / "commands").rglob("*.md"):
+                name = ":".join(path.relative_to(root / "commands").with_suffix("").parts)
+                commands.setdefault(name, str(path))
+    return commands
+
+
+def models():
+    try:
+        items = json.loads((CODEX / "models_cache.json").read_text())["models"]
+        return {m["slug"]: [e["effort"] for e in m.get("supported_reasoning_levels", [])]
+                for m in items if m.get("visibility") != "hide"}
+    except (KeyError, OSError, ValueError):
+        return {}
