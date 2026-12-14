@@ -57,22 +57,6 @@
             "type": "command",
             "command": "bash '/Users/sergi.ferriz/.claude/hooks/herdr-agent-state.sh' session",
             "timeout": 10
-          },
-          {
-            "type": "command",
-            "command": "bash \"$HOME/dev/mumpo/work/skills/limits-endings/hooks/endings-context.sh\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "sh \"$HOME/.claude/hooks/herdr-todo.sh\"",
-            "timeout": 5
           }
         ]
       }
