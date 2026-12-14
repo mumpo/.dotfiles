@@ -35,6 +35,12 @@ def worker(db, key, job):
             reply = chat["messages"][-1]
             if kind in ("native", "commands", "context", "cwd"):
                 chat[kind] = value
+            elif kind == "plan":
+                reply["plan"] = value
+            elif kind == "permission":
+                chat["options"]["permission"] = value
+            elif kind == "enqueue":
+                chat["queue"].insert(0, value)
             elif kind == "checkpoint":
                 reply["checkpoint"] = {"session":chat["native"], "turn":value}
             elif kind == "paragraph":
@@ -66,7 +72,8 @@ def worker(db, key, job):
             if approval and "allow" in approval:
                 change(lambda c: c.update(approval=None))
                 return dict(allow=approval["allow"], session=approval.get("session", False),
-                            message=approval.get("message", ""))
+                            message=approval.get("message", ""), answers=approval.get("answers"),
+                            updatedInput=approval.get("updatedInput"))
             time.sleep(.15)
         raise InterruptedError()
 
@@ -354,6 +361,9 @@ def dispatch(db, action, p):
                 a["allow"] = p["allow"] is True
                 a["session"] = p.get("session") is True
                 a["message"] = str(p.get("message") or "")[:2000]
+                # Answers to clarifying questions, or a replacement tool input.
+                a["answers"] = p.get("answers") if isinstance(p.get("answers"), dict) else None
+                a["updatedInput"] = p.get("updatedInput") if isinstance(p.get("updatedInput"), dict) else None
         elif action == "send":
             message = dict(role="user", text=p["text"], files=p.get("files",[]), images=p.get("images",[]), at=int(time.time()*1000))
             attachments(message, cwd, p.get("imageNames"))

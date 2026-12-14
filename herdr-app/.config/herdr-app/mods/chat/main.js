@@ -12,9 +12,12 @@ const MODES = [
   {key:"ask", label:"Ask for approval", icon:"perm-ask.svg"},
   {key:"edits", label:"Accept edits", icon:"perm-edits.svg"},
   {key:"auto", label:"Approve for me", icon:"perm-auto.svg"},
+  {key:"plan", label:"Plan", icon:"perm-plan.svg"},
   {key:"full", label:"Full access", icon:"perm-full.svg", warn:true},
 ];
 const modeOf = key => MODES.find(m => m.key === key) || MODES[0];
+// Shift+Tab order; Full access is only reachable from the picker.
+const CYCLE = ["ask", "edits", "auto", "plan"];
 const kilo = n => n >= 1000 ? (n / 1000).toFixed(n < 10000 ? 1 : 0).replace(/\.0$/, "") + "k" : String(n);
 const percent = (n, max) => (Math.round(n / max * 1000) / 10) + "%";
 // 24-hour HH:mm, built by hand: the script engine's toLocale*String ignores the options.
@@ -95,6 +98,9 @@ function describeTool(tool) {
   return {kind:"other", title:tool.type || "Tool", code:"", output:text(tool)};
 }
 
+// The plan of an accepted ExitPlanMode call (a denied one comes back as an error).
+const acceptedPlan = tool => tool.name === "ExitPlanMode" && tool.tool_use_id && !tool.is_error ? tool.input?.plan || "" : "";
+
 function groupLabel(items) {
   const counts = new Map();
   for (const d of items) counts.set(d.kind, (counts.get(d.kind) || 0) + 1);
@@ -109,7 +115,8 @@ function groupLabel(items) {
 export default class Chat extends View {
   init(_, cx) {
     // Tab is a window-level "focus next" binding that fires before on_key_down, so it needs its own action.
-    cx.bind_keys([{keystroke: "tab", action: "chat.complete", context: "ChatComposer"}]);
+    cx.bind_keys([{keystroke: "tab", action: "chat.complete", context: "ChatComposer"},
+      {keystroke: "shift-tab", action: "chat.cycleMode", context: "ChatComposer"}]);
     const p = props() || {};
     this.cwd = p.cwd || focused()?.cwd || home();
     this.space = p.space || focused()?.space;
@@ -129,10 +136,14 @@ export default class Chat extends View {
     this.denyNote = InputState.new({placeholder: "Or tell the agent what to do instead…"});
     // Enter in the note denies with it; empty, Enter allows.
     this.denyNote.on("submit", (_, cx) => {
+      if (this.chat?.approval?.name === "AskUserQuestion") return;
       const message = this.denyNote.value().trim();
       this.decide(cx, !message, {message});
     });
     this.modelSearch.on("change", (_, cx) => cx.notify());
+    // Clarifying-question cards: picked labels per question index, and an "Other" field per question.
+    this.picked = {};
+    this.others = {};
     // /resume modal: this.sessions is null while closed.
     this.sessions = null;
     this.sessionSearch = InputState.new({placeholder: "Search sessions"});
@@ -220,6 +231,8 @@ export default class Chat extends View {
           // Measured against the previous frame, so a big chunk can't outrun the tolerance.
           const bottom = this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 160;
           const ended = Boolean(this.chat.job) && !c.job;
+          // Approving a plan switches the mode on the worker's side; follow it.
+          if (c.options?.permission !== this.chat.options?.permission) this.options.permission = c.options?.permission;
           this.chat = c;
           if (bottom) { this.stick = true; this.tail = ended ? 4 : 2; }
         }
@@ -340,7 +353,8 @@ export default class Chat extends View {
     } else if (this.menu === "agent") {
       this.agent = item; this.options = {}; this.menu = null; this.publish(); this.loadCatalog(cx);
     } else {
-      this.options[this.menu] = item === "Default" ? null : item;
+      if (this.menu === "permission") this.setMode(item);
+      else this.options[this.menu] = item === "Default" ? null : item;
       if (this.menu === "model") this.options.effort = null;
       this.menu = null;
     }
@@ -416,6 +430,34 @@ export default class Chat extends View {
     if (!a || "allow" in a) return;
     this.denyNote.set_value("");
     this.task(cx, async () => { this.chat = await this.call("approve", {token:a.token, allow, ...extra}); });
+  }
+  // Entering Plan remembers the mode it came from, so approving the plan can go back to it.
+  setMode(key) {
+    const current = modeOf(this.options.permission).key;
+    if (key === "plan" && current !== "plan") this.options.prePlan = current;
+    this.options.permission = key;
+  }
+  cycleMode(cx) {
+    this.setMode(CYCLE[(CYCLE.indexOf(modeOf(this.options.permission).key) + 1) % CYCLE.length]);
+    cx.notify();
+  }
+  otherInput(i) {
+    return this.others[i] ??= InputState.new({placeholder: "Other…"});
+  }
+  // Selected labels for a question, with the "Other" text counted as an answer.
+  answerOf(q, i) {
+    const other = this.otherInput(i).value().trim();
+    const picked = this.picked[i] || [];
+    return q.multiSelect ? [...picked, ...(other ? [other] : [])] : other ? [other] : picked;
+  }
+  sendAnswers(questions, cx) {
+    const answers = {};
+    for (const [i, q] of questions.entries()) {
+      const a = this.answerOf(q, i);
+      if (!a.length) return;
+      answers[q.question] = a;
+    }
+    this.decide(cx, true, {answers});
   }
   stop(cx) { this.task(cx, async () => { this.chat = await this.call("stop"); }); }
   menuKey(event, cx) {
@@ -657,6 +699,21 @@ export default class Chat extends View {
     });
     return group.child(list);
   }
+  // The approved plan, collapsed to a one-line preview; click to read it.
+  planCard(plan, id) {
+    const t = theme(), key = "plan" + id, open = this.expanded[key];
+    const first = plan.split("\n").map(l => l.replace(/^[#>*\-\s]+/, "")).find(Boolean) || "";
+    return v_flex().id("approved-plan-" + id).w_full().my(10).rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+      .child(h_flex().id("approved-plan-head-" + id).px(12).py(8).gap(10).items_center().cursor_pointer()
+        .hover(s => s.bg(t.hover)).on_click((_, cx) => { this.expanded[key] = !open; cx.notify(); })
+        .child(div().text_color(t.muted).child(svg("mods/chat/perm-plan.svg").size(16).flex_none()))
+        .child(div().text_size(13).flex_none().child("Approved plan"))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child(open ? "" : clip(first, 80)))
+        .child(div().text_color(t.dim).child(svg("mods/chat/" + (open ? "chevron-down.svg" : "chevron-right.svg")).size(16).flex_none())))
+      .when(open, el => el.child(div().id("approved-plan-body-" + id).px(14).pt(14).pb(12)
+        .child(TextView.markdown("plan-msg-" + id, plan).font_family(FONT).raw_html(false).selectable(true)
+          .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }))));
+  }
   reply(m, i) {
     const t = theme();
     const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
@@ -672,7 +729,10 @@ export default class Chat extends View {
       const tools = Object.values(m.tools || {}), groups = [];
       for (const tool of tools) {
         const pos = Math.min(tool.pos || 0, m.text.length), last = groups.at(-1);
-        if (last && last.pos === pos) last.items.push(describeTool(tool));
+        const plan = acceptedPlan(tool);
+        // The approved plan replaces its tool row and ends the group, so it sits where it was approved.
+        if (plan) groups.push({pos, items:[], plan, closed:true});
+        else if (last && last.pos === pos && !last.closed) last.items.push(describeTool(tool));
         else groups.push({pos, items:[describeTool(tool)]});
       }
       const markdown = (text, id) => {
@@ -687,10 +747,13 @@ export default class Chat extends View {
       let from = 0;
       groups.forEach((g, n) => {
         markdown(m.text.slice(from, g.pos), i + "-" + n);
-        box.child(this.actions(g.items, i + "-" + n, live && n === groups.length - 1 && g.pos >= m.text.trimEnd().length));
+        if (g.items.length) box.child(this.actions(g.items, i + "-" + n, live && n === groups.length - 1 && g.pos >= m.text.trimEnd().length));
+        if (g.plan) box.child(this.planCard(g.plan, i + "-" + n));
         from = g.pos;
       });
       markdown(m.text.slice(from), i + "-end");
+      // Codex proposes the plan as an item, not a tool call: its approval comes at the end of the turn.
+      if (m.plan && !groups.some(g => g.plan)) box.child(this.planCard(m.plan, i + "-end"));
     }
     const running = m.role === "assistant" && this.chat.job && !this.chat.approval && i === this.chat.messages.length - 1;
     if (running && (m.status || !m.text)) {
@@ -729,6 +792,7 @@ export default class Chat extends View {
     const root = v_flex().size_full().min_h(0).font_family(FONT).bg(t.background).text_color(t.foreground).text_size(14)
       .key_context("ChatComposer")
       .on_action("chat.complete", (_e, cx) => { this.complete(cx); cx.notify(); })
+      .on_action("chat.cycleMode", (_e, cx) => this.cycleMode(cx))
       .on_key_down((e,cx) => this.menuKey(e, cx))
       .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
@@ -750,7 +814,8 @@ export default class Chat extends View {
     let approvalBox = null;
     if (c?.approval && !("allow" in c.approval)) {
       const a = c.approval, d = a.details || {};
-      if (this.approvalToken !== a.token) { this.approvalToken = a.token; this.denyNote.set_value(""); this.denyNote.focus(); }
+      if (this.approvalToken !== a.token) { this.approvalToken = a.token; this.denyNote.set_value(""); if (a.name !== "AskUserQuestion") this.denyNote.focus(); }
+      if (this.cardToken !== a.token) { this.cardToken = a.token; this.picked = {}; this.others = {}; }
       const title = !a.name.includes("/") && a.name !== "applyPatchApproval" && a.name !== "execCommandApproval" ? a.name
         : /fileChange|applyPatch/.test(a.name) ? "file changes" : /permissions/.test(a.name) ? "extra permissions" : "command";
       const command = Array.isArray(d.command) ? d.command.join(" ") : (d.command ?? d.file_path ?? d.path ?? d.url ?? d.pattern);
@@ -758,7 +823,65 @@ export default class Chat extends View {
       const note = d.description ?? d.reason;
       const pill = (id, label, fn) => div().id(id).px(12).py(6).rounded(8).bg(t.raised).cursor_pointer().text_size(13)
         .hover(s => s.bg(t.selected)).on_click((_, cx) => fn(cx)).child(label);
-      approvalBox = v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden()
+      const primary = (id, label, fn, hint = "↵") => h_flex().id(id).px(12).py(6).gap(12).items_center().rounded(8).border(2).border_color(t.foreground)
+        .cursor_pointer().text_size(13).hover(s => s.bg(t.raised)).on_click((_, cx) => fn(cx))
+        .child(div().child(label)).when(Boolean(hint), el => el.child(div().px(6).rounded(4).bg(t.raised).text_color(t.muted).child(hint)));
+      const card = () => v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden();
+      if (a.name === "ExitPlanMode") {
+        approvalBox = card()
+          .child(v_flex().p(14).gap(10)
+            .child(h_flex().items_center().gap(10).text_size(14)
+              .child(div().text_color(t.muted).child(svg("mods/chat/perm-plan.svg").size(16).flex_none()))
+              .child(div().child("Plan")))
+            .child(div().id("plan-body").max_h(360).overflow_y_scroll()
+              .child(TextView.markdown("plan-" + a.token, String(d.plan ?? "")).font_family(FONT).raw_html(false).selectable(true)
+                .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }))))
+          .child(div().h(1).bg(t.border))
+          .child(h_flex().px(14).py(8).gap(6).items_center()
+            .child(Input.new(this.denyNote).flex_1().text_size(13))
+            .child(div().id("plan-keep").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
+              .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false, {message: this.denyNote.value().trim()})).child("Keep planning"))
+            .child(primary("plan-approve", "Approve", cx => this.decide(cx, true))));
+      } else if (a.name === "AskUserQuestion") {
+        const questions = d.questions || [];
+        const ready = questions.every((q, i) => this.answerOf(q, i).length);
+        const body = v_flex().p(14).gap(16);
+        questions.forEach((q, i) => {
+          const picked = this.picked[i] || [];
+          const options = v_flex().gap(6);
+          for (const o of q.options || []) {
+            const on = picked.includes(o.label);
+            options.child(h_flex().id("ask-" + i + "-" + o.label).px(12).py(8).gap(10).items_start().rounded(8).border(1)
+              .border_color(on ? t.foreground : t.border).bg(on ? t.selected : t.background).cursor_pointer()
+              .hover(s => s.bg(t.raised))
+              .on_click((_, cx) => {
+                this.picked[i] = q.multiSelect ? (on ? picked.filter(l => l !== o.label) : [...picked, o.label]) : [o.label];
+                if (!q.multiSelect) this.otherInput(i).set_value("");
+                cx.notify();
+              })
+              .child(div().mt(2).size(14).flex_none().rounded(q.multiSelect ? 3 : 7).border(1).border_color(on ? t.foreground : t.dim)
+                .flex().items_center().justify_center().when(on, el => el.child(div().size(8).rounded(q.multiSelect ? 2 : 4).bg(t.foreground))))
+              .child(v_flex().min_w(0).child(div().text_size(14).child(o.label))
+                .when(Boolean(o.description), el => el.child(div().text_size(12).text_color(t.dim).child(o.description)))));
+          }
+          options.child(h_flex().px(12).py(6).rounded(8).border(1).border_color(t.border).bg(t.background)
+            .child(Input.new(this.otherInput(i)).flex_1().text_size(13)));
+          body.child(v_flex().gap(8)
+            .when(Boolean(q.header), el => el.child(div().self_start().px(8).rounded(10).bg(t.raised).text_size(11).text_color(t.muted).child(q.header)))
+            .child(div().text_size(14).child(q.question))
+            .child(options));
+        });
+        approvalBox = card()
+          .child(div().id("ask-body").max_h(420).overflow_y_scrollbar().child(body))
+          .child(div().h(1).bg(t.border))
+          .child(h_flex().px(14).py(8).gap(6).items_center().justify_end()
+            .child(div().id("ask-skip").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
+              .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false)).child("Skip"))
+            .child(h_flex().id("ask-send").px(12).py(6).rounded(8).border(2).border_color(ready ? t.foreground : t.border)
+              .text_size(13).text_color(ready ? t.foreground : t.dim)
+              .when(ready, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => this.sendAnswers(questions, cx)))
+              .child("Send answers")));
+      } else approvalBox = v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden()
         .child(v_flex().p(14).gap(10)
           .child(h_flex().justify_between().items_center()
             .child(h_flex().items_center().gap(10).text_size(14)
@@ -925,10 +1048,11 @@ export default class Chat extends View {
       }))
       .child(svg("mods/chat/plus.svg").size(18).flex_none()));
     const mode = modeOf(this.options.permission);
-    controls.child(popover("permission", div().id("permission-trigger").size(28).rounded(6).flex().items_center().justify_center().cursor_pointer()
+    controls.child(popover("permission", h_flex().id("permission-trigger").h(28).px(6).gap(6).rounded(6).items_center().cursor_pointer()
       .text_color(mode.warn ? "#e5b73b" : t.muted).hover(s => s.bg(t.hover).text_color(mode.warn ? "#e5b73b" : t.foreground)).tooltip(mode.label)
       .when(this.menu === "permission", el => el.bg(t.hover))
-      .child(svg("mods/chat/" + mode.icon).size(18).flex_none()), pops.permission, "bottom_left"))
+      .child(svg("mods/chat/" + mode.icon).size(18).flex_none())
+      .child(div().text_size(12).child(mode.label)), pops.permission, "bottom_left"))
       .child(div().flex_1());
     const catalog = this.catalog[this.agent];
     const selectedModel = this.options.model || catalog?.default;

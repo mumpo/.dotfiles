@@ -139,9 +139,14 @@ def catalog(agent, cwd):
     return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":next(iter(choices), None)}
 
 
-def prompt(chat, native_fork=False):
+PLAN_NOTE = "Plan mode: investigate the project and propose a plan. Do not change any files."
+
+
+def prompt(chat, native_fork=False, plan_note=False):
     message = chat["messages"][-2]
     text = message["text"]
+    if plan_note:
+        text += "\n\n" + PLAN_NOTE
     if message.get("files"):
         text += "\n\nReferenced project files:\n" + "\n".join(message["files"])
     if message.get("fileContents"):
@@ -155,16 +160,30 @@ def prompt(chat, native_fork=False):
 
 
 # Permission modes from the chat UI, per agent. Other values pass through unchanged.
-CLAUDE_MODES = {"ask":"default", "edits":"acceptEdits", "auto":"auto", "full":"bypassPermissions"}
+CLAUDE_MODES = {"ask":"default", "edits":"acceptEdits", "auto":"auto", "full":"bypassPermissions", "plan":"plan"}
+# Codex has no plan sandbox of its own: plan is read-only, and its native plan mode is a separate collaborationMode.
 CODEX_MODES = {"ask":("read-only","on-request"), "edits":("workspace-write","on-request"),
-               "auto":("workspace-write","on-failure"), "full":("danger-full-access","never")}
+               "auto":("workspace-write","on-failure"), "full":("danger-full-access","never"),
+               "plan":("read-only","on-request")}
+
+
+def user_message(text, options):
+    return dict(role="user", text=text, files=[], images=[], at=int(time.time() * 1000), options=options)
+
+
+def answer_lists(answers):
+    """{question: [labels]} from the UI's answers, whatever shape they arrive in."""
+    return {q: [str(v) for v in (a if isinstance(a, list) else [a]) if str(v)] for q, a in (answers or {}).items()}
 
 
 def codex(chat, update, alive, ask):
     opts = chat["options"]
     previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
     checkpoint = previous.get("checkpoint") if not chat["native"] else None
-    text, images = prompt(chat, bool(checkpoint))
+    plan = opts.get("permission") == "plan"
+    # Native plan mode needs a model for its settings; without one, plan is read-only plus a note in the prompt.
+    plan_model = (opts.get("model") or next(iter(models()), None)) if plan else None
+    text, images = prompt(chat, bool(checkpoint), plan and not plan_model)
     content = [{"type":"text", "text":text, "text_elements":[]}]
     content.extend({"type":"localImage", "path":path} for path in images)
     name = text.split(maxsplit=1)[0].removeprefix("/") if text.startswith("/") else None
@@ -175,8 +194,12 @@ def codex(chat, update, alive, ask):
     with transport(["codex", "app-server", "--stdio"], chat["cwd"]) as (send, incoming):
         def request(i, method, params):
             send(dict(id=i, method=method, params=params))
-        request(1, "initialize", {"clientInfo":{"name":"herdr_chat","title":"Herdr Chat","version":"1"}})
+        init = {"clientInfo":{"name":"herdr_chat","title":"Herdr Chat","version":"1"}}
+        if plan_model:
+            init["capabilities"] = {"experimentalApi":True}
+        request(1, "initialize", init)
         sid = turn_id = None
+        plan_text = last_text = ""
         def cancel():
             if sid and turn_id:
                 request(4, "turn/interrupt", {"threadId":sid,"turnId":turn_id})
@@ -206,6 +229,9 @@ def codex(chat, update, alive, ask):
                     params = {"threadId":sid, "input":content}
                     if opts.get("effort"):
                         params["effort"] = opts["effort"]
+                    if plan_model:
+                        params["collaborationMode"] = {"mode":"plan", "settings":{
+                            "model":plan_model, "reasoning_effort":opts.get("effort"), "developer_instructions":None}}
                     request(3, "turn/start", params)
             elif i is not None:
                 if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
@@ -221,6 +247,11 @@ def codex(chat, update, alive, ask):
                     answer = verdict(ask(method, data))
                     send({"id":i, "result":{"scope":"session" if answer["session"] else "turn",
                                             "permissions":data["permissions"] if answer["allow"] else {}}})
+                elif method == "item/tool/requestUserInput":
+                    questions = [dict(q, multiSelect=False) for q in data.get("questions", [])]
+                    answer = verdict(ask("AskUserQuestion", {"questions":questions}))
+                    given = answer_lists(answer["answers"]) if answer["allow"] else {}
+                    send({"id":i, "result":{"answers":{q["id"]:{"answers":given.get(q["question"], [])} for q in questions}}})
                 else:
                     send({"id":i, "error":{"code":-32601, "message":"Unsupported Herdr client request: " + method}})
             elif method == "thread/tokenUsage/updated":
@@ -237,7 +268,11 @@ def codex(chat, update, alive, ask):
                     if method == "item/started":
                         update("paragraph", "")
                     elif item.get("text"):
+                        last_text = item["text"]
                         update("final_text", item["text"])
+                elif item["type"] == "plan":
+                    if method == "item/completed":
+                        plan_text = item.get("text") or ""
                 elif item["type"] in ("commandExecution","fileChange","mcpToolCall","webSearch","dynamicToolCall"):
                     if method == "item/started":
                         label = item.get("command") or item["type"]
@@ -248,12 +283,24 @@ def codex(chat, update, alive, ask):
                 update("checkpoint", turn["id"])
                 if turn.get("error"):
                     raise RuntimeError(turn["error"]["message"])
+                proposal = plan_text or (last_text if plan and not plan_model else "")
+                if plan and proposal.strip():
+                    answer = verdict(ask("ExitPlanMode", {"plan":proposal}))
+                    # The next turn goes through the queue: approving leaves plan mode, feedback stays in it.
+                    if answer["allow"]:
+                        update("plan", proposal)
+                        update("enqueue", user_message("Go ahead with the plan.", dict(opts, permission=opts.get("prePlan") or "ask")))
+                    elif answer["message"]:
+                        update("enqueue", user_message(answer["message"], dict(opts)))
                 return
 
 
 def verdict(answer):
     """What the user decided: allow, for the rest of the session, or a message when denying."""
-    return answer if isinstance(answer, dict) else dict(allow=bool(answer), session=False, message="")
+    if not isinstance(answer, dict):
+        answer = dict(allow=bool(answer))
+    return dict(allow=bool(answer.get("allow")), session=bool(answer.get("session")), message=answer.get("message") or "",
+                answers=answer.get("answers"), updatedInput=answer.get("updatedInput"))
 
 
 WORKTREE_MOVES = (re.compile("Created worktree at \u201c([^\u201d]+)\u201d"),
@@ -306,17 +353,30 @@ def claude(chat, update, alive, ask):
                 if req["subtype"] == "can_use_tool":
                     answer = verdict(ask(req["tool_name"], req["input"]))
                     if answer["allow"]:
-                        result = {"behavior":"allow","updatedInput":req["input"]}
+                        updated = answer["updatedInput"] or req["input"]
+                        if req["tool_name"] == "AskUserQuestion":
+                            updated = dict(updated, answers={q: ", ".join(v) for q, v in answer_lists(answer["answers"]).items()})
+                        result = {"behavior":"allow","updatedInput":updated}
                         if answer["session"]:
                             result["updatedPermissions"] = req.get("permission_suggestions") or [
                                 {"type":"addRules", "rules":[{"toolName":req["tool_name"]}],
                                  "behavior":"allow", "destination":"session"}]
                     else:
-                        result = {"behavior":"deny","message":answer["message"] or "Declined in Herdr"}
+                        fallback = {"ExitPlanMode":"The user wants you to keep planning. Revise the plan.",
+                                    "AskUserQuestion":"The user skipped the questions."}
+                        result = {"behavior":"deny","message":answer["message"] or fallback.get(req["tool_name"], "Declined in Herdr")}
                     response = {"subtype":"success","response":result}
+                    leave_plan = req["tool_name"] == "ExitPlanMode" and answer["allow"]
                 else:
                     response = {"subtype":"error","error":"Unsupported control request"}
                 send({"type":"control_response","response":dict(response,request_id=event["request_id"])})
+                if req["subtype"] == "can_use_tool" and leave_plan:
+                    # Approving the plan returns to the mode in use before it, for this turn and the next ones.
+                    back = opts.get("prePlan") or "ask"
+                    send({"type":"control_request", "request_id":str(uuid.uuid4()),
+                          "request":{"subtype":"set_permission_mode", "mode":CLAUDE_MODES.get(back, back)}})
+                    update("permission", back)
+                    update("plan", req["input"].get("plan", ""))
             elif kind == "stream_event":
                 part = event["event"]
                 if part["type"] == "message_start":

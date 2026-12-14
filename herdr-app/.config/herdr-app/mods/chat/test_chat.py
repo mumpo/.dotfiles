@@ -121,9 +121,21 @@ class Sessions(unittest.TestCase):
             self.call("close")
             self.assertEqual(len(self.call("sessions", scope="project", query="needle")),1)
 
+    def test_approve_action_keeps_answers(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            chat = self.call("send", text="go", options={})
+        chat["approval"] = dict(token="tok", name="AskUserQuestion", details={})
+        store.save(self.db, chat)
+        self.db.commit()
+        done = self.call("approve", token="tok", allow=True, answers={"q":["a"]}, updatedInput={"k":1})
+        self.assertEqual(done["approval"]["answers"], {"q":["a"]})
+        self.assertEqual(done["approval"]["updatedInput"], {"k":1})
+        self.assertIs(done["approval"]["allow"], True)
+
 
 class Protocol(unittest.TestCase):
-    def simulate(self, agent, events, allow):
+    def simulate(self, agent, events, allow, options=None, model_list=None):
         sent, updates, requests = [], [], []
         @contextmanager
         def transport(args, cwd):
@@ -132,9 +144,11 @@ class Protocol(unittest.TestCase):
             requests.append((name, details))
             return allow
         chat = store.fresh("/tmp", agent)
+        chat["options"] = options or {}
         bridge.append_turn(chat, {"role":"user","text":"hello"})
-        with patch.object(providers, "transport", transport):
+        with patch.object(providers, "transport", transport), patch.object(providers, "models", lambda: model_list or {}):
             getattr(providers,agent)(chat, lambda k,v: updates.append((k,v)), lambda:True, approve)
+        self.requests = requests
         self.assertEqual(len(requests),1)
         return sent,updates
 
@@ -170,6 +184,119 @@ class Protocol(unittest.TestCase):
         self.assertIn({"id":22,"result":{"decision":"accept"}}, sent)
         self.assertIn(("delta","hello"),updates)
         self.assertIn(("checkpoint","t"),updates)
+
+    def claude_tool(self, name, tool_input, answer, options=None):
+        events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":name,"input":tool_input}},
+                  {"type":"result","result":"ok"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, updates = self.simulate("claude", events, answer, options)
+        reply = [m for m in sent if m.get("type") == "control_response"][0]["response"]["response"]
+        return reply, sent, updates
+
+    def test_plan_maps_to_each_agent(self):
+        self.assertEqual(providers.CLAUDE_MODES["plan"], "plan")
+        self.assertEqual(providers.CODEX_MODES["plan"], ("read-only", "on-request"))
+
+    def test_claude_plan_starts_in_plan_mode(self):
+        events = [{"type":"result","result":"ok"}, {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        args = []
+        @contextmanager
+        def transport(a, cwd):
+            args.append(a)
+            yield (lambda m: None), lambda alive, cancel=None: iter(events)
+        chat = store.fresh("/tmp", "claude")
+        chat["options"] = {"permission":"plan"}
+        bridge.append_turn(chat, {"role":"user","text":"hi"})
+        with patch.object(providers, "transport", transport):
+            providers.claude(chat, lambda k, v: None, lambda: True, None)
+        self.assertEqual(args[0][args[0].index("--permission-mode") + 1], "plan")
+
+    def test_exit_plan_mode_approval_returns_to_the_previous_mode(self):
+        plan = {"plan":"1. do it"}
+        reply, sent, updates = self.claude_tool("ExitPlanMode", plan, True, {"permission":"plan", "prePlan":"edits"})
+        self.assertEqual(reply, {"behavior":"allow", "updatedInput":plan})
+        switch = [m for m in sent if m.get("type") == "control_request"][0]["request"]
+        self.assertEqual(switch, {"subtype":"set_permission_mode", "mode":"acceptEdits"})
+        self.assertIn(("permission", "edits"), updates)
+        self.assertIn(("plan", "1. do it"), updates)
+
+    def test_exit_plan_mode_defaults_back_to_ask(self):
+        reply, sent, updates = self.claude_tool("ExitPlanMode", {"plan":"p"}, True, {"permission":"plan"})
+        self.assertEqual([m for m in sent if m.get("type") == "control_request"][0]["request"]["mode"], "default")
+        self.assertIn(("permission", "ask"), updates)
+
+    def test_exit_plan_mode_keep_planning_sends_feedback_and_stays(self):
+        reply, sent, updates = self.claude_tool("ExitPlanMode", {"plan":"p"}, dict(allow=False, message="add tests"))
+        self.assertEqual(reply, {"behavior":"deny", "message":"add tests"})
+        self.assertFalse([m for m in sent if m.get("request", {}).get("subtype") == "set_permission_mode"])
+        self.assertFalse([u for u in updates if u[0] in ("permission", "plan")])
+        reply, *_ = self.claude_tool("ExitPlanMode", {"plan":"p"}, False)
+        self.assertEqual(reply["behavior"], "deny")
+        self.assertIn("keep planning", reply["message"])
+
+    def test_ask_user_question_answers_extend_the_original_input(self):
+        original = {"questions":[{"question":"Which db?", "header":"DB", "multiSelect":False, "options":[{"label":"pg","description":""}]},
+                                 {"question":"Which extras?", "header":"X", "multiSelect":True, "options":[]}]}
+        answer = dict(allow=True, answers={"Which db?":["pg"], "Which extras?":["a", "b", "custom"]})
+        reply, *_ = self.claude_tool("AskUserQuestion", original, answer)
+        self.assertEqual(reply, {"behavior":"allow", "updatedInput":dict(original, answers={"Which db?":"pg", "Which extras?":"a, b, custom"})})
+        reply, *_ = self.claude_tool("AskUserQuestion", original, False)
+        self.assertEqual(reply["behavior"], "deny")
+
+    def codex_turn(self, events, answer, options, model_list=None):
+        sent, updates = self.simulate("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}}, *events], answer,
+                                      options, model_list)
+        return sent, updates
+
+    def turn_start(self, sent):
+        return [m for m in sent if m.get("method") == "turn/start"][0]["params"]
+
+    def test_codex_native_plan_mode_and_approval(self):
+        events = [{"method":"item/completed","params":{"item":{"id":"p","type":"plan","text":"the plan"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        opts = {"permission":"plan", "prePlan":"edits", "model":"m1"}
+        sent, updates = self.codex_turn(events, True, opts)
+        mode = self.turn_start(sent)["collaborationMode"]
+        self.assertEqual((mode["mode"], mode["settings"]["model"]), ("plan", "m1"))
+        self.assertEqual(self.requests[0], ("ExitPlanMode", {"plan":"the plan"}))
+        queued = [v for k, v in updates if k == "enqueue"]
+        self.assertEqual((queued[0]["text"], queued[0]["options"]["permission"]), ("Go ahead with the plan.", "edits"))
+        self.assertIn(("plan", "the plan"), updates)
+
+    def test_codex_keep_planning_queues_feedback_in_plan_mode(self):
+        events = [{"method":"item/completed","params":{"item":{"id":"p","type":"plan","text":"the plan"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        opts = {"permission":"plan", "model":"m1"}
+        _, updates = self.codex_turn(events, dict(allow=False, message="smaller"), opts)
+        queued = [v for k, v in updates if k == "enqueue"]
+        self.assertEqual((queued[0]["text"], queued[0]["options"]["permission"]), ("smaller", "plan"))
+        _, updates = self.codex_turn(events, False, opts)
+        self.assertFalse([u for u in updates if u[0] in ("enqueue", "plan")])
+
+    def test_codex_plan_falls_back_to_read_only_with_a_note(self):
+        events = [{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"my proposal"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        sent, updates = self.codex_turn(events, True, {"permission":"plan"})
+        start = self.turn_start(sent)
+        self.assertNotIn("collaborationMode", start)
+        self.assertIn(providers.PLAN_NOTE, start["input"][0]["text"])
+        thread = [m for m in sent if m.get("method") == "thread/start"][0]["params"]
+        self.assertEqual((thread["sandbox"], thread["approvalPolicy"]), ("read-only", "on-request"))
+        self.assertEqual(self.requests[0], ("ExitPlanMode", {"plan":"my proposal"}))
+
+    def test_codex_user_input_request_gets_answers_by_question_id(self):
+        question = {"id":"q1", "header":"H", "question":"Which?", "options":[{"label":"a","description":"d"}]}
+        events = [{"id":30,"method":"item/tool/requestUserInput","params":{"questions":[question]}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        sent, _ = self.codex_turn(events, dict(allow=True, answers={"Which?":["a"]}), {})
+        self.assertIn({"id":30, "result":{"answers":{"q1":{"answers":["a"]}}}}, sent)
+        self.assertEqual(self.requests[0][0], "AskUserQuestion")
+        self.assertEqual(self.requests[0][1]["questions"][0]["multiSelect"], False)
+
+    def test_verdict_carries_answers(self):
+        self.assertEqual(providers.verdict(True)["allow"], True)
+        v = providers.verdict(dict(allow=True, answers={"q":["a"]}, updatedInput={"x":1}))
+        self.assertEqual((v["answers"], v["updatedInput"], v["session"], v["message"]), ({"q":["a"]}, {"x":1}, False, ""))
 
 
 if __name__ == "__main__":
