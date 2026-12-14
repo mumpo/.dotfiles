@@ -134,6 +134,7 @@ export default class Chat extends View {
     this.matches = [];
     this.expanded = {};
     this.catalog = {};
+    this.composerFocused = false;
     this.generation = 0;
     this.agent = shared("chat.agent." + this.space) || shared("chat.agent") || "codex";
     this.input = TextareaState.new({rows:2, placeholder:"Ask anything, @ to mention files, / for commands"});
@@ -169,6 +170,8 @@ export default class Chat extends View {
       return;
     }
     this.input.on("change", (_, cx) => this.suggest(cx));
+    this.input.on("focus", (_, cx) => { this.composerFocused = true; cx.notify(); });
+    this.input.on("blur", (_, cx) => { this.composerFocused = false; cx.notify(); });
     this.input.on("submit", (e, cx) => {
       // Shift+Enter: the textarea has already inserted the newline itself.
       if (e.shift) return;
@@ -875,7 +878,8 @@ export default class Chat extends View {
           .on_click((_, cx) => { this.followTail(); cx.notify(); })
           .child(svg("mods/chat/arrow-down.svg").size(14).flex_none())
           .child(div().child("New agent replies"))))));
-    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1().border_color(t.border).bg(t.hover);
+    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1().border_color(t.border).bg(t.background)
+      .when(this.composerFocused, el => el.shadow_sm()).when(!this.composerFocused, el => el.shadow_xs());
     // Menus and popovers float above the composer instead of pushing its content down.
     const floating = [], pops = {};
     if (this.error || c?.error) composer.child(div().text_color(t.foreground).child(this.error || c.error));
