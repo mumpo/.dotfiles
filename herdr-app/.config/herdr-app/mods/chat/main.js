@@ -617,7 +617,7 @@ export default class Chat extends View {
   actions(items, key, running) {
     const t = theme(), mono = settings().font_family, dim = t.dim;
     const icon = (file, size = 16) => svg("mods/chat/" + file).size(size).flex_none();
-    const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "file-edit.svg" : k === "read" ? "eye.svg" : "tool.svg";
+    const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "pencil.svg" : k === "read" ? "eye.svg" : "tool.svg";
     const tail = () => running ? div().text_size(12).frames(["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"], 90) : icon("check.svg", 14);
     const title = (d, inline) => {
       if (!d.label) return div().min_w(0).text_size(14).truncate().child(oneLine(d));
@@ -1079,7 +1079,7 @@ export default class Chat extends View {
     // square while a turn runs and nothing is typed; flat and inert otherwise.
     const ready = Boolean(this.input.value().trim() || this.images.length || this.files.length);
     const stopping = Boolean(c?.job) && !ready;
-    controls.child(div().id("send").ml(c?.context ? 4 : 8).size(36).rounded_full().flex_none().flex().items_center().justify_center()
+    controls.child(div().id("send").ml(c?.context ? 4 : 8).size(28).rounded(6).flex_none().flex().items_center().justify_center()
       .bg(ready ? "#2ea043" : t.raised).text_color(ready ? "#ffffff" : stopping ? t.foreground : t.dim)
       .tooltip(stopping ? "Stop" : c?.job ? "Queue" : "Send")
       .when(ready || stopping, el => el.cursor_pointer().hover(s => s.bg(ready ? "#3fb950" : t.hover))
