@@ -135,6 +135,7 @@ export default class Chat extends View {
     this.expanded = {};
     this.catalog = {};
     this.composerFocused = false;
+    this.agents = ["codex", "claude"];
     this.generation = 0;
     this.agent = shared("chat.agent." + this.space) || shared("chat.agent") || "codex";
     this.input = TextareaState.new({rows:2, placeholder:"Ask anything, @ to mention files, / for commands"});
@@ -208,6 +209,9 @@ export default class Chat extends View {
         this.rename("Chat");
         setShared("chat.ready." + this.slot, true);
       }
+      // Only offer agents whose CLI is installed on this machine.
+      try { this.agents = await this.call("agents", {}); } catch (e) {}
+      if (!this.agents.includes(this.agent)) this.agent = this.agents[0];
       this.restore(await this.call("open", {agent:this.agent, fork:p.fork}));
       this.publish();
       this.setCwd(this.chat.cwd || this.cwd, cx);
@@ -608,7 +612,7 @@ export default class Chat extends View {
     const catalog = this.catalog[this.agent];
     const models = catalog?.models || {};
     switch (this.menu) {
-      case "agent": return ["codex","claude"];
+      case "agent": return this.agents;
       case "model": return ["Default", ...Object.keys(models).filter(m => m !== "default")];
       case "effort": return ["Default", ...(models[this.options.model || catalog?.default] || [])];
       case "permission": return MODES.map(m => m.key);
@@ -981,10 +985,10 @@ export default class Chat extends View {
     }
     if (this.menu === "model-picker") {
       const locked = Boolean(c?.messages.length);
-      const agents = locked ? [this.agent] : ["codex", "claude"];
+      const agents = locked ? [this.agent] : this.agents;
       const pic = a => image(a === "claude" ? "mods/chat/claude-star.svg" : "icons/" + a + ".svg");
       const catalog = this.catalog[this.agent];
-      const selectedModel = this.options.model || catalog?.default;
+      const selectedModel = this.options.model || c?.model || catalog?.default;
       const query = this.modelSearch.value().toLowerCase();
       // A search spans every agent that can still be chosen; otherwise the rail's agent.
       const rows = (query ? agents : [this.agent]).flatMap(a =>
@@ -1113,7 +1117,7 @@ export default class Chat extends View {
           this.menu = key; this.choice = 0;
           if (key === "model-picker") {
             this.modelSearch.set_value(""); this.modelSearch.focus();
-            for (const a of ["codex", "claude"]) this.loadCatalog(cx, a);
+            for (const a of this.agents) this.loadCatalog(cx, a);
           }
         } else if (this.menu === key) this.menu = null;
         cx.notify();
@@ -1134,7 +1138,7 @@ export default class Chat extends View {
       .child(div().text_size(12).child(mode.label)), pops.permission, "bottom_left"))
       .child(div().flex_1());
     const catalog = this.catalog[this.agent];
-    const selectedModel = this.options.model || catalog?.default;
+    const selectedModel = this.options.model || c?.model || catalog?.default;
     const effortLabel = shortEffort(this.options.effort);
     controls.child(popover("model-picker",
       h_flex().id("model-trigger").gap(5).px(8).py(4).rounded(6).items_center()

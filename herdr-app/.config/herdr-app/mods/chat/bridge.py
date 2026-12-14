@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ def worker(db, key, job):
     def update(kind, value):
         def apply(chat):
             reply = chat["messages"][-1]
-            if kind in ("native", "commands", "context", "cwd"):
+            if kind in ("native", "commands", "context", "cwd", "model"):
                 chat[kind] = value
             elif kind == "plan":
                 reply["plan"] = value
@@ -292,6 +293,8 @@ def attachments(message, cwd, names=None):
 def dispatch(db, action, p):
     if action == "paste":
         return clipboard_image()
+    if action == "agents":
+        return [a for a in ("codex", "claude") if shutil.which(a)] or ["claude", "codex"]
     cwd = os.path.realpath(p["cwd"])
     if action == "catalog":
         return providers.catalog(p["agent"], cwd)

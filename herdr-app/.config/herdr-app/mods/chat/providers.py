@@ -238,6 +238,8 @@ def codex(chat, update, alive, ask):
                 elif i == 2:
                     sid = event["result"]["thread"]["id"]
                     update("native", sid)
+                    if event["result"].get("model"):
+                        update("model", event["result"]["model"])
                     params = {"threadId":sid, "input":content}
                     if opts.get("effort"):
                         params["effort"] = opts["effort"]
@@ -360,6 +362,8 @@ def claude(chat, update, alive, ask):
             if kind == "system" and event.get("subtype") == "init":
                 update("native", event["session_id"])
                 update("commands", event.get("slash_commands", []))
+                if event.get("model"):
+                    update("model", event["model"])
             elif kind == "control_request":
                 req = event["request"]
                 if req["subtype"] == "can_use_tool":
