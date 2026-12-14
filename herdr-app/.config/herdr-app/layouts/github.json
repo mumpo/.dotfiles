@@ -1,6 +1,6 @@
 {
   "id": "root",
-  "ui_font": "Fira Sans",
+  "ui_font": "Inter Variable",
   "cloned_from": {
     "name": "main",
     "version": "0.1.15"
@@ -139,8 +139,8 @@
                     "width": 1,
                     "color": "accent"
                   },
-                  "radius": 10,
-                  "gap": 8,
+                  "radius": 0,
+                  "gap": 0,
                   "lone": true
                 }
               }
@@ -205,8 +205,8 @@
               "hidden": true
             }
           ],
-          "padding": 8,
-          "gap": 8
+          "padding": 0,
+          "gap": 0
         },
         {
           "id": "status",
@@ -238,7 +238,7 @@
     12
   ],
   "divider": {
-    "width": 1,
+    "width": 0,
     "color": "border"
   },
   "titlebar": "none",

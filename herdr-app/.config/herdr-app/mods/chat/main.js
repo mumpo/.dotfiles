@@ -208,6 +208,13 @@ export default class Chat extends View {
     cx.spawn(async () => {
       for (;;) if (await nextCommand() === "focus") this.input.focus();
     });
+    // A hidden copy is not rendered, so watch tab focus on a timer (which keeps running while hidden)
+    // instead of render: switching back to this tab then focuses the textarea on the rising edge.
+    cx.timer.every(100, cx => {
+      const tabFocused = this.tab != null && focused()?.tab === this.tab;
+      if (tabFocused && !this.tabFocused) this.input.focus();
+      this.tabFocused = tabFocused;
+    });
     cx.timer.every(300, cx => {
       if (this.hidden && this.settled) { this.hidden = false; cx.notify(); }
       // Layout can finish growing after a chunk lands (the last chunk, the action row and
@@ -832,9 +839,6 @@ export default class Chat extends View {
   }
   render() {
     const t = theme(), c = this.chat;
-    const tabFocused = this.tab != null && focused()?.tab === this.tab;
-    if (tabFocused && !this.tabFocused) this.input.focus();
-    this.tabFocused = tabFocused;
     const root = v_flex().size_full().min_h(0).font_family(FONT).bg(t.background).text_color(t.foreground).text_size(14)
       .key_context("ChatComposer")
       .on_action("chat.complete", (_e, cx) => { this.complete(cx); cx.notify(); })

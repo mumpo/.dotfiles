@@ -9,5 +9,7 @@
   "theme": {
     "light": "github-light",
     "dark": "github-dark"
-  }
+  },
+  "_comment_pane_scrollbars": "Hidden on purpose: Herdr draws the scrollbar track line and thumb together and offers no way to hide only the track, so both are off until a mod can render a thumb alone.",
+  "pane_scrollbars": false
 }

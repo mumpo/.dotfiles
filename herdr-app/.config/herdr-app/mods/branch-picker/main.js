@@ -432,7 +432,7 @@ export default class BranchPicker extends View {
     const binding = keys().find(k => k.section === "global" && k.action === "mod.open:workspace-palette");
     const hint = binding ? binding.keys.split("-").map(k => ({ cmd: hostWindow()?.platform === "macos" ? "⌘" : "Ctrl+", shift: "⇧", alt: "⌥", ctrl: "⌃" })[k] || k.toUpperCase()).join("") + "  commands" : "commands";
     const needs = list.filter(a => a.status === "blocked").length;
-    return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
+    return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).text_size(11.8).text_color(t.muted)
       .child(label(space?.machine ? "server" : "monitor", space?.machine || "This computer"))
       .child(Popover.new("branch-picker-popover").open(this.open).anchor("bottom_left")
         // A running pull/push/etc. must not be dismissed by the host (focus shifts from the toast or shared-state redraws); Esc and × still close.
