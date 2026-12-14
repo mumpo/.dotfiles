@@ -151,6 +151,8 @@ export default class Chat extends View {
     this.sessionSearch.on("change", (_, cx) => this.loadSessions(cx, 140));
     this.sessionSearch.on("submit", (_, cx) => this.openSession(cx));
     this.scroll = ScrollHandle.new();
+    // Following the tail, or free (the user scrolled away); unread = replies arrived while free.
+    this.follow = true; this.unread = false; this.seen = "";
     if (checking()) return;
     if (p.overlay) {
       const current = spaces().find(s => s.active);
@@ -210,7 +212,9 @@ export default class Chat extends View {
       if (this.hidden && this.settled) { this.hidden = false; cx.notify(); }
       // Layout can finish growing after a chunk lands (the last chunk, the action row and
       // timestamp appearing): keep following the tail for a few more ticks.
-      if (this.tail > 0) { this.tail--; this.stick = true; cx.notify(); }
+      if (this.tail > 0 && this.follow) { this.tail--; this.stick = true; cx.notify(); }
+      // Scrolling back to the bottom resumes following.
+      if (!this.follow && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
       if (!this.chat || this.busy || this.polling) return;
       const title = this.currentTitle();
@@ -229,13 +233,16 @@ export default class Chat extends View {
           // The agent may have switched branches during the turn.
           if (c.cwd && c.cwd !== this.cwd) this.setCwd(c.cwd, cx);
           else if (this.chat.job && !c.job) this.loadCheckout(cx);
-          // Measured against the previous frame, so a big chunk can't outrun the tolerance.
-          const bottom = this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 160;
           const ended = Boolean(this.chat.job) && !c.job;
           // Approving a plan switches the mode on the worker's side; follow it.
           if (c.options?.permission !== this.chat.options?.permission) this.options.permission = c.options?.permission;
           this.chat = c;
-          if (bottom) { this.stick = true; this.tail = ended ? 4 : 2; }
+          if (this.follow) { this.stick = true; this.tail = ended ? 4 : 2; }
+          else {
+            const last = c.messages[c.messages.length - 1];
+            const sig = c.messages.length + ":" + (last ? JSON.stringify(last).length : 0);
+            if (sig !== this.seen) this.unread = true;
+          }
         }
       }).catch(e => { this.error = String(e); }).finally(() => { this.polling = false; cx.notify(); });
     });
@@ -275,9 +282,11 @@ export default class Chat extends View {
     if (this.tab) setShared("chat.cwd", {...shared("chat.cwd"), [this.tab]: cwd});
     this.loadCheckout(cx);
   }
+  atBottom(slack) { return this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - slack; }
+  followTail() { this.follow = true; this.unread = false; this.stick = true; this.tail = 2; }
   rename(name) { if (this.tab) { this.observedTitle = name; run("tab.rename", {id:this.tab, name}); } }
   restore(chat) {
-    this.chat = chat; this.stick = true;
+    this.chat = chat; this.stick = true; this.follow = true; this.unread = false;
     // Hide the transcript until the jump to the bottom has been laid out, so the
     // first frame at the top never shows.
     this.hidden = chat.messages.length > 0; this.settled = false;
@@ -561,7 +570,7 @@ export default class Chat extends View {
       setShared("chat.agent", this.agent); setShared("chat.agent." + this.space, this.agent);
       if (first && this.currentTitle() === "Chat") this.rename(this.chat.title);
       this.input.set_value(""); this.images = []; this.files = []; this.edit = null;
-      this.stick = true;
+      this.followTail();
     });
   }
   choices() {
@@ -817,14 +826,29 @@ export default class Chat extends View {
       .on_key_down((e,cx) => this.menuKey(e, cx))
       .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
-      .track_scroll(this.scroll).px(24).py(12).gap(8);
+      .track_scroll(this.scroll).px(24).py(12).gap(8)
+      .on_scroll_wheel((e, cx) => {
+        // Wheel up (content moves down) leaves following; getting back to the bottom is caught on the tick.
+        if (e.delta.y > 0 && this.follow) {
+          this.follow = false; this.tail = 0; this.stick = false;
+          const m = this.chat?.messages || [], last = m[m.length - 1];
+          this.seen = m.length + ":" + (last ? JSON.stringify(last).length : 0);
+          cx.notify();
+        }
+      });
     (c?.messages || []).forEach((m,i) => transcript.child(this.reply(m,i)));
     transcript.child(div().id("chat-end").h(1).flex_none());
     // Request the scroll while rendering so it targets the children just built,
     // not the previous frame's.
     if (this.stick) { this.stick = false; this.settled = true; this.scroll.scroll_to_item((c?.messages || []).length); }
     if (this.hidden) transcript.opacity(0);
-    root.child(div().relative().flex_1().min_h(0).child(transcript));
+    root.child(div().relative().flex_1().min_h(0).child(transcript)
+      .when(!this.follow && this.unread, el => el.child(div().absolute().bottom(12).left(0).right(0).flex().justify_center()
+        .child(h_flex().id("new-replies").gap(6).px(12).py(6).items_center().rounded(16).border_1().border_color(t.border)
+          .bg(t.raised).text_size(13).cursor_pointer().hover(s => s.bg(t.selected))
+          .on_click((_, cx) => { this.followTail(); cx.notify(); })
+          .child(svg("mods/chat/arrow-down.svg").size(14).flex_none())
+          .child(div().child("New agent replies"))))));
     const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1().border_color(t.border).bg(t.hover);
     // Menus and popovers float above the composer instead of pushing its content down.
     const floating = [], pops = {};
