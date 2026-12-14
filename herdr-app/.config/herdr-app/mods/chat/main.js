@@ -28,6 +28,12 @@ const clock = (d, full = false) => {
 };
 const token = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
 const imagePath = p => /\.(png|jpe?g|gif|webp|svg)$/i.test(p);
+const cwdLabel = cwd => {
+  const parts = (cwd || "").split("/").filter(Boolean);
+  if (parts.length >= 4 && parts[parts.length - 2] === "worktrees" && parts[parts.length - 3] === ".claude")
+    return parts[parts.length - 4];
+  return parts[parts.length - 1] || "/";
+};
 
 function newTab(space, cwd, fork) {
   const slot = token();
@@ -1160,7 +1166,7 @@ export default class Chat extends View {
     const folder = h_flex().items_center().justify_between().gap(12).px(4).text_size(12).text_color(t.dim)
       .child(h_flex().items_center().gap(6).min_w(0)
         .child(svg("mods/chat/folder.svg").size(14).flex_none())
-        .child(div().min_w(0).truncate().child(((this.cwd || "").split("/").filter(Boolean).pop() || "/")
+        .child(div().min_w(0).truncate().child(cwdLabel(this.cwd)
           + (this.checkout ? " · " + this.checkout : "")))
         .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
           .child(svg("mods/chat/branch.svg").size(14).flex_none())
