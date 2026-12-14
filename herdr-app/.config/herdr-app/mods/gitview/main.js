@@ -1050,7 +1050,7 @@ export default class GitList extends View {
     const mode = MODES[this.mode];
     this.tr.drew(() => this.traceFields());
     return this.place
-      .frame(v_flex().id("gitview").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13), t, focused)
+      .frame(v_flex().id("gitview").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13), t, focused)
       .track_focus(this.handle)
       .on_mouse_down("left", (_e, cx) => { this.focusHere(cx); cx.notify(); })
       .on_size_change((size, cx) => {

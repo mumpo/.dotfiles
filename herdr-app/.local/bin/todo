@@ -1,2 +1,0 @@
-#!/bin/sh
-exec python3 "${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app/mods/todo/todo.py" "$@"

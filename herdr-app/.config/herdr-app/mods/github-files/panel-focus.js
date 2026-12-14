@@ -48,9 +48,8 @@ export class PanelFocus {
   frame(element, t) {
     const hasFocus = this.handle.is_focused() || this.childFocused;
     if (!hasFocus) this.viaApp = false;
+    // The right sidebar's layout column draws the border and focus ring.
     return element.track_focus(this.handle)
-      .on_mouse_down("left", (_event, cx) => this.request(cx))
-      .rounded(10).overflow_hidden().border_1()
-      .border_color(hasFocus ? t.accent : t.border);
+      .on_mouse_down("left", (_event, cx) => this.request(cx));
   }
 }

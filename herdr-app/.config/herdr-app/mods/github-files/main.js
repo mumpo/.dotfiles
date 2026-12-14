@@ -209,7 +209,7 @@ export default class Files extends View {
     return rows.map((entry, index) => {
       const { path, depth, open } = entry, mark = this.marks[`${this.root}/${path}`];
       return h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer()
-        .bg(this.selected === path ? t.selected : t.background).hover(s => s.bg(t.hover))
+        .bg(this.selected === path ? t.selected : t.chrome).hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.selectRow(entry, index); entry.dir ? this.toggle(path, cx) : this.show(path, cx); })
         .child(entry.dir ? svg(`mods/github-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/github-files/${entry.dir ? (open ? "folder-open" : "folder") : "file"}.svg`).size(entry.dir ? 16 : 14).flex_none().text_color(entry.dir ? (settings().dark ? "#4493f8" : "#54aeff") : t.muted))
@@ -221,7 +221,7 @@ export default class Files extends View {
   render(cx) {
     if (key() !== this.context?.key) this.refresh(cx);
     const t = theme();
-    return this.panelFocus.frame(v_flex().id("files").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13), t)
+    return this.panelFocus.frame(v_flex().id("files").size_full().min_h(0).bg(t.chrome).text_color(t.foreground).text_size(13), t)
       .on_key_down((e, cx) => this.key(e, cx))
       .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))

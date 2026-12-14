@@ -11,6 +11,12 @@ function find(node, id) {
   return null;
 }
 
+// The right sidebar (the "panel" column, its views in the "panel-body" stack).
+// Its header (mods/right-sidebar) hides it; while hidden, this bar shows the toggle.
+const VIEWS = ["files", "changes"];
+const toggleSidebar = () => run("layout.toggle", { id: "panel" });
+const showView = (id) => { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); };
+
 // A tab's label: its own name when someone gave one, else what runs in it:
 // the agent session's own title, else the program (zsh for a plain shell).
 function tabName(c, ps) {
@@ -35,55 +41,23 @@ export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
     this.scroll = ScrollHandle.new();
-    this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    cx.spawn(async (cx) => {
+    cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
-        const id = command.replace(/^toggle-/, "");
-        if (["files", "changes", "prs", "markdown", "todo"].includes(id) && command === `toggle-${id}`) {
-          this.togglePanel(id, cx);
+        if (command === "toggle-sidebar") toggleSidebar();
+        else {
+          const id = command.replace(/^toggle-/, "");
+          if (VIEWS.includes(id) && command === `toggle-${id}`) this.togglePanel(id);
         }
       }
     });
   }
 
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
-    if (!space || !panel) return;
-    const now = panel.hidden ? null : body?.active ?? null;
-    if (space.id !== this.space) {
-      const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
-      if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
-        if (want !== now) {
-          this.pending = { want, until: Date.now() + 1000 };
-          if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
-          else run("layout.hide", { id: "panel" });
-          return;
-        }
-      }
-    }
-    // Until the restore lands (or something else won), the old state isn't a choice.
-    if (this.pending) {
-      if (this.pending.want !== now && Date.now() < this.pending.until) return;
-      this.pending = null;
-    }
-    if (this.panels[space.id] === now) return;
-    this.panels[space.id] = now;
-    localStorage.setItem("panels", JSON.stringify(this.panels));
-  }
-
-  togglePanel(id, cx) {
+  togglePanel(id) {
     const root = layout(), panel = find(root, "panel"), body = find(root, "panel-body");
     if (!panel || !body?.children?.some(child => child.id === id)) return;
     if (!panel.hidden && body.active === id) run("layout.hide", { id: "panel" });
-    else {
-      run("layout.select", { stack: "panel-body", child: id });
-      run("layout.show", { id: "panel" });
-      if (id === "todo") cx.timer.after(100, () => run("todo.focus:panel"));
-    }
+    else showView(id);
   }
 
   render() {
@@ -128,28 +102,16 @@ export default class Tabs extends View {
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
       ? Math.max(10, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
       : 10;
-    const panel = find(root, "panel"), body = find(root, "panel-body");
-    const enabled = shared("workspace.panels") ?? ["files", "changes"];
-    this.syncPanel(space, panel, body, [...enabled, "prs", "markdown", "todo"]);
-    const panelButton = (id, label, icon) => {
-      const on = panel && !panel.hidden && body?.active === id;
-      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(6)
-        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
-        .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
-        .on_click((_e, cx) => this.togglePanel(id, cx)).child(svg(icon).size(14)).child(label);
-    };
-    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome)
+    const panel = find(root, "panel");
+    return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_l(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => { if (Math.abs(e.delta.y) >= 1) run(e.delta.y > 0 ? "tab.prev" : "tab.next"); })
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))
       .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
-      .when(enabled.includes("files"), el => el.child(panelButton("files", "Files", "mods/files/file.svg")))
-      .when(enabled.includes("changes"), el => el.child(panelButton("changes", "Changes", "mods/changes/changes.svg")))
-      .child(panelButton("prs", "PRs", "mods/prs/pr.svg"))
-      .child(panelButton("markdown", "Markdown", "mods/markdown/markdown.svg"))
-      .child(panelButton("todo", "To do", "mods/todo/checkbox.svg"))
+      // The right sidebar's own header has this toggle while it shows.
+      .when(Boolean(panel?.hidden), el => el.child(button("rsb-show", svg("mods/right-sidebar/sidebar-right.svg").size(15), toggleSidebar).size(28).text_color(t.muted).tooltip("Show sidebar")))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-nums/win-min.svg").size(16) : "−", () => run("window.minimize")))
         .child(button("maximize", w.platform === "windows" ? svg(`mods/tabs-nums/${w.maximized ? "win-restore" : "win-max"}.svg`).size(16) : "□", () => run("window.maximize")))
         .child(button("close-window", w.platform === "windows" ? svg("mods/tabs-nums/win-close.svg").size(16) : svg("mods/pane/close.svg").size(13), () => run("window.close"))));

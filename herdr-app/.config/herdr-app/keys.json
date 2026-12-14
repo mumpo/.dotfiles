@@ -63,7 +63,6 @@
     "cmd-shift-o": "mod.open:project-clone",
     "cmd-x": "pane.close",
     "cmd-shift-x": "mod.open:space-close",
-    "cmd-shift-r": "mod.open:prs",
     "cmd-shift-g": "mod.open:gitview-sidebar",
     "cmd-g": "mod.open:gitview-tab",
     "cmd-e": {"command": "tab.new", "args": {"name": "nvim", "argv": ["nvim"]}},

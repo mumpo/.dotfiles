@@ -89,13 +89,12 @@ function entries() {
   for (const [id, title, words] of [
     ["files", "Files", "file explorer tree"],
     ["changes", "Changes", "git diff source control"],
-    ["prs", "PRs", "pull requests github"],
-    ["markdown", "Markdown", "md preview viewer"],
-    ["todo", "To do", "todo to-do tasks checklist checkbox"],
   ]) {
     list.push({ name: `tabs-nums.toggle-${id}`, args: {}, group: "Layout",
       title: `Toggle ${title} sidebar`, words: `panel sidebar ${words}` });
   }
+  list.push({ name: "tabs-nums.toggle-sidebar", args: {}, group: "Layout",
+    title: "Toggle right sidebar", words: "panel sidebar right files changes" });
   for (const l of layouts()) {
     const t = { main: "Herdr", terminals: "Terminals", win98: "Herdr 98" }[l] ?? l.charAt(0).toUpperCase() + l.slice(1);
     list.push({ name: "layout.switch", args: { name: l }, group: "Layout", title: `Layout: ${t}`, words: `look ${l}` });
