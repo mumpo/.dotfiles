@@ -639,7 +639,7 @@ export default class Chat extends View {
     const t = theme(), mono = settings().font_family, dim = t.dim;
     const icon = (file, size = 16) => svg("mods/chat/" + file).size(size).flex_none();
     const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "pencil.svg" : k === "read" ? "eye.svg" : "tool.svg";
-    const tail = () => running ? div().text_size(12).frames(["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"], 90) : icon("check.svg", 14);
+    const tail = () => running ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900) : icon("check.svg", 14);
     const title = (d, inline) => {
       if (!d.label) return div().min_w(0).text_size(14).truncate().child(oneLine(d));
       const el = h_flex().gap(8).items_center().min_w(0).text_size(14)
@@ -779,7 +779,7 @@ export default class Chat extends View {
     const running = m.role === "assistant" && this.chat.job && !this.chat.approval && i === this.chat.messages.length - 1;
     if (running && (m.status || !m.text)) {
       box.child(h_flex().gap(8).items_center().text_size(13).text_color(t.dim)
-        .child(div().w(14).frames(["⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧","⠇","⠏"], 90))
+        .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
         .child(div().child(m.status || "Waiting for " + nameOf(this.agent) + "…")));
     }
     // Hover actions, in order: copy, fork, timestamp (the user's also gets rewind).
@@ -1046,6 +1046,10 @@ export default class Chat extends View {
     for (const group of [this.images,this.files]) group.forEach((s,i) =>
       composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
     composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
+    // Subagents still running: Task/Agent tool calls of the live turn that have no result yet.
+    const last = c?.messages[c.messages.length - 1];
+    const subagents = c?.job && last?.role === "assistant"
+      ? Object.values(last.tools || {}).filter(x => x.type === "tool_use" && (x.name === "Task" || x.name === "Agent")).length : 0;
     const controls = h_flex().items_center().gap(4);
     // Popups live in the host's overlay layer (Popover), above everything in the window,
     // pinned above their trigger. The open state is this.menu, so select() closes them.
@@ -1109,13 +1113,17 @@ export default class Chat extends View {
     if (c?.queue.length) composer.child(div().text_size(12).text_color(t.dim).child(c.queue.length + " queued"));
     // Same 24px gutter and 1080px column as the transcript.
     if (floating.length) composer.child(v_flex().absolute().bottom("100%").left(0).right(0).pb(6).gap(6).children(floating));
-    const folder = h_flex().items_center().gap(6).px(4).text_size(12).text_color(t.dim)
-      .child(svg("mods/chat/folder.svg").size(14).flex_none())
-      .child(div().min_w(0).truncate().child(((this.cwd || "").split("/").filter(Boolean).pop() || "/")
-        + (this.checkout ? " · " + this.checkout : "")))
-      .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
-        .child(svg("mods/chat/branch.svg").size(14).flex_none())
-        .child(div().min_w(0).truncate().child(this.branch))));
+    const folder = h_flex().items_center().justify_between().gap(12).px(4).text_size(12).text_color(t.dim)
+      .child(h_flex().items_center().gap(6).min_w(0)
+        .child(svg("mods/chat/folder.svg").size(14).flex_none())
+        .child(div().min_w(0).truncate().child(((this.cwd || "").split("/").filter(Boolean).pop() || "/")
+          + (this.checkout ? " · " + this.checkout : "")))
+        .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
+          .child(svg("mods/chat/branch.svg").size(14).flex_none())
+          .child(div().min_w(0).truncate().child(this.branch)))))
+      .when(subagents > 0, el => el.child(h_flex().items_center().gap(6).flex_none()
+        .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
+        .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))));
     root.child(h_flex().w_full().px(24).pb(14).justify_center()
       .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
     return this.sessions ? root.relative().child(this.sessionsModal(t)) : root;
