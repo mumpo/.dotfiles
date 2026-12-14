@@ -474,13 +474,15 @@ export default class Chat extends View {
     this.task(cx, async () => { this.chat = await this.call("approve", {token:a.token, allow, ...extra}); });
   }
   // Entering Plan remembers the mode it came from, so approving the plan can go back to it.
+  // The chosen mode, else the agent's own default (Claude's settings.json defaultMode).
+  mode() { return modeOf(this.options.permission || this.catalog[this.agent]?.permission); }
   setMode(key) {
-    const current = modeOf(this.options.permission).key;
+    const current = this.mode().key;
     if (key === "plan" && current !== "plan") this.options.prePlan = current;
     this.options.permission = key;
   }
   cycleMode(cx) {
-    this.setMode(CYCLE[(CYCLE.indexOf(modeOf(this.options.permission).key) + 1) % CYCLE.length]);
+    this.setMode(CYCLE[(CYCLE.indexOf(this.mode().key) + 1) % CYCLE.length]);
     cx.notify();
   }
   otherInput(i) {
@@ -1027,7 +1029,7 @@ export default class Chat extends View {
       }
       pops.model = picker;
     } else if (this.menu === "permission") {
-      const current = modeOf(this.options.permission).key;
+      const current = this.mode().key;
       const pop = v_flex().id("permission-menu").font_family(FONT).w(280).p(6).rounded(10).border(1).border_color(t.border).bg(t.background);
       for (const m of MODES) {
         const color = m.warn ? "#e5b73b" : t.foreground;
@@ -1108,7 +1110,7 @@ export default class Chat extends View {
         this.images.push(...((await pickFiles({prompt:"Attach image",multiple:true})) || []).filter(imagePath));
       }))
       .child(svg("mods/chat/plus.svg").size(18).flex_none()));
-    const mode = modeOf(this.options.permission);
+    const mode = this.mode();
     controls.child(popover("permission", h_flex().id("permission-trigger").h(28).px(6).gap(6).rounded(6).items_center().cursor_pointer()
       .text_color(mode.warn ? "#e5b73b" : t.muted).hover(s => s.bg(t.hover).text_color(mode.warn ? "#e5b73b" : t.foreground)).tooltip(mode.label)
       .when(this.menu === "permission", el => el.bg(t.hover))

@@ -103,6 +103,17 @@ def describe(path):
     return ""
 
 
+def claude_default_mode(cwd):
+    # permissions.defaultMode from Claude's settings; project and local files override the user one.
+    mode = None
+    for path in (Path.home()/".claude"/"settings.json", Path(cwd)/".claude"/"settings.json", Path(cwd)/".claude"/"settings.local.json"):
+        try:
+            mode = json.loads(path.read_text()).get("permissions", {}).get("defaultMode") or mode
+        except (OSError, ValueError, AttributeError):
+            pass
+    return next((key for key, value in CLAUDE_MODES.items() if value == mode), None)
+
+
 def catalog(agent, cwd):
     native = native_commands(agent, cwd)
     commands = set(native)
@@ -119,7 +130,8 @@ def catalog(agent, cwd):
                 commands.update(c["name"] for c in data.get("commands", []))
                 descriptions.update({c["name"]: " ".join(c["description"].split()) for c in data.get("commands", []) if c.get("description")})
                 choices = {m["value"]:m.get("supportedEffortLevels", []) for m in data.get("models", [])}
-                return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":"default"}
+                return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":"default",
+                        "permission":claude_default_mode(cwd)}
         raise RuntimeError(result.stderr.strip() or "Claude model list unavailable.")
     choices = models()
     if not choices:
