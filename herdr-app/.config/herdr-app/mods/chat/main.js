@@ -826,6 +826,8 @@ export default class Chat extends View {
       if (h) this.hovered = i; else if (this.hovered === i) this.hovered = null;
       cx.notify();
     });
+    // Hold the actions back until the reply in flight has finished.
+    if (m.role === "assistant" && this.chat.job && i === this.chat.messages.length - 1) return box;
     return box.child(row);
   }
   render() {
