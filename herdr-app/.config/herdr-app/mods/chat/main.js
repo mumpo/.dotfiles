@@ -1,7 +1,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, Popover, HoverCard, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pickFiles,
-  nextCommand, props, run, setShared, settings, shared, spaces, theme } from "herdr";
+  nextCommand, playSound, props, run, setShared, settings, shared, spaces, theme, window } from "herdr";
 
 const FONT = "Inter Variable";
 const nameOf = a => a === "claude" ? "Claude Code" : "Codex";
@@ -211,6 +211,7 @@ export default class Chat extends View {
       // Layout can finish growing after a chunk lands (the last chunk, the action row and
       // timestamp appearing): keep following the tail for a few more ticks.
       if (this.tail > 0) { this.tail--; this.stick = true; cx.notify(); }
+      this.syncStatus();
       if (!this.chat || this.busy || this.polling) return;
       const title = this.currentTitle();
       if (title && title !== this.observedTitle) {
@@ -240,6 +241,25 @@ export default class Chat extends View {
     });
   }
 
+  // The host only tracks terminal agents. Publish this chat's state (working / blocked / done) so
+  // the tab and sidebar mods can draw it, and play the same sounds a CLI agent tab would.
+  syncStatus() {
+    if (!this.tab || !this.chat) return;
+    const raw = this.chat.approval && !("allow" in this.chat.approval) ? "blocked" : this.chat.job ? "working" : "idle";
+    const space = spaces().find(s => s.id === this.space);
+    const seen = Boolean(space?.active && space.tabs.find(t => t.id === this.tab)?.active) && window()?.focused !== false;
+    const prev = this.rawStatus;
+    this.rawStatus = raw;
+    if (prev !== undefined && prev !== raw) {
+      const sound = raw === "blocked" ? "blocked" : raw === "idle" && prev === "working" ? "done" : null;
+      if (raw === "idle") this.finished = true;
+      if (sound && !seen && settings().sounds?.enabled !== false) playSound(sound);
+    }
+    if (seen || raw !== "idle") this.finished = false;
+    const status = raw !== "idle" ? raw : this.finished ? "done" : null;
+    const all = shared("chat.status") ?? {};
+    if ((all[this.tab] ?? null) !== status) setShared("chat.status", {...all, [this.tab]: status});
+  }
   currentTitle() {
     return spaces().find(s => s.id === this.space)?.tabs.find(t => t.id === this.tab)?.name;
   }
@@ -285,6 +305,7 @@ export default class Chat extends View {
     });
   }
   async close() {
+    if (this.tab && shared("chat.status")?.[this.tab]) setShared("chat.status", {...shared("chat.status"), [this.tab]: null});
     if (this.slot && !checking()) await this.call("close");
   }
   // "Main checkout" or the linked worktree's name for a git folder; null outside git.

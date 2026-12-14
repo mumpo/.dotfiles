@@ -73,6 +73,12 @@ const chatProgram = (tab, ps) => {
   return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : `icons/${agent}.svg`, tint: false } : null;
 };
 
+// A chat tab has no terminal, so the host never gives it a status: the chat publishes its own.
+const tabStatus = (c) => shared("chat.status")?.[c.id] ?? c.status;
+const RANK = { blocked: 4, done: 3, working: 2 };
+// A space shows its most urgent status, chat tabs included.
+const spaceStatus = (w) => (w.tabs ?? []).reduce((best, c) => (RANK[tabStatus(c)] ?? 0) > (RANK[best] ?? 0) ? tabStatus(c) : best, w.status);
+
 export default class Spaces extends View {
   init(_props, cx) {
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
@@ -436,8 +442,8 @@ export default class Spaces extends View {
       .when(Boolean(program?.icon), (el) => el.child(program.tint ? svg(program.icon).size(13).flex_none().text_color(t.muted) : image(program.icon).size(13).flex_none()))
       // Agent titles: up to two lines (16px each), the rest cut. Others: one line, ellipsis.
       .child(div().flex_1().min_w(0).when(multi, (el) => el.line_height("16px").max_h(32).overflow_hidden().whitespace_normal()).when(!multi, (el) => el.truncate()).when(on, (el) => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
-      .when(c.status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
-      .when(c.status === "blocked" || c.status === "done", (el) => el.child(div().size(6).flex_none().rounded(3).bg(t[c.status])))
+      .when(tabStatus(c) === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
+      .when(tabStatus(c) === "blocked" || tabStatus(c) === "done", (el) => el.child(div().size(6).flex_none().rounded(3).bg(t[tabStatus(c)])))
       .when(Boolean(badge), (el) => el.child(h_flex().flex_none().h(16).px(5).rounded(4).items_center().bg("#f5c518").text_size(11).text_color("#1b1b1b")
         .child(div().font_bold().child(badge.slice(0, typed.length)))
         .child(div().child(badge.slice(typed.length)))));
@@ -522,7 +528,7 @@ export default class Spaces extends View {
       .when(!w.active, (el) => el.hover((s) => s.bg(t.hover)))
       .on_click(() => run("space.select", { id: w.id }))
       .child(div().text_color(w.active ? t.foreground : t.muted).child(removing(w.id) ? trash(13) : String(i + 1)))
-      .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
+      .child(div().absolute().right(5).text_color(tone(t, spaceStatus(w))).child(glyph(spaceStatus(w)))));
   }
 
   render() {

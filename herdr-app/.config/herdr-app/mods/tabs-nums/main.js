@@ -28,6 +28,9 @@ const chatProgram = (tab, ps) => {
   return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : `icons/${agent}.svg`, tint: false } : null;
 };
 
+// A chat tab has no terminal, so the host never gives it a status: the chat publishes its own.
+const tabStatus = (c) => shared("chat.status")?.[c.id] ?? c.status;
+
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
@@ -115,8 +118,8 @@ export default class Tabs extends View {
         .child(div().flex_none().text_color(t.dim).child(String(i + 1)))
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().when(c.active, el => el.font_semibold()).child(c.zoomed ? `${name} Z` : name))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
-        .when(c.status === "blocked" || c.status === "done", el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(tabStatus(c) === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(tabStatus(c) === "blocked" || tabStatus(c) === "done", el => el.child(div().size(6).rounded(3).bg(t[tabStatus(c)])))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/pane/close.svg").size(12))));
       return h_flex().relative().h_full().flex_none().items_center().child(tab)
         .when(c.active, el => el.child(div().absolute().left(0).right(0).bottom(0).h(2).bg(settings().dark ? "#f78166" : "#fd8c73")));
