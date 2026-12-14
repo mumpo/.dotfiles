@@ -330,6 +330,16 @@ export default class Chat extends View {
         if (this.branch === "HEAD") this.branch = (await exec("git", ["rev-parse", "--short", "HEAD"], {cwd: this.cwd})).stdout.trim();
       } catch (e) { this.checkout = null; this.branch = null; }
       cx.notify();
+      // Open PR for the branch, if gh is installed and one exists.
+      let pr = null;
+      try {
+        const out = this.branch && await exec("gh", ["pr", "view", "--json", "number,url,state"], {cwd: this.cwd});
+        if (out && out.code === 0) {
+          const info = JSON.parse(out.stdout);
+          if (info.state === "OPEN" && /^https:\/\//.test(info.url)) pr = {number: info.number, url: info.url};
+        }
+      } catch (e) {}
+      if (pr?.url !== this.pr?.url) { this.pr = pr; cx.notify(); }
     });
   }
   loadCatalog(cx, agent = this.agent) {
@@ -1144,7 +1154,13 @@ export default class Chat extends View {
           + (this.checkout ? " · " + this.checkout : "")))
         .when(Boolean(this.branch), el => el.child(h_flex().items_center().gap(6).ml(10).min_w(0)
           .child(svg("mods/chat/branch.svg").size(14).flex_none())
-          .child(div().min_w(0).truncate().child(this.branch)))))
+          .child(div().min_w(0).truncate().child(this.branch))
+          .when(Boolean(this.pr), el => el.child(h_flex().id("pr-link").items_center().gap(4).flex_none().ml(4)
+            .text_color("#58a6ff").cursor_pointer().hover(s => s.text_color("#79c0ff"))
+            .tooltip("Open pull request #" + this.pr.number)
+            .on_click((_, cx) => cx.open_url(this.pr.url))
+            .child(svg("mods/chat/pr.svg").size(14).flex_none())
+            .child(div().child("#" + this.pr.number)))))))
       .when(subagents > 0, el => el.child(h_flex().items_center().gap(6).flex_none()
         .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
         .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))));
