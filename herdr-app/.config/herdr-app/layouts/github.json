@@ -33,47 +33,14 @@
           "resizable": false
         },
         {
-          "id": "sidebar-lists",
-          "type": "column",
+          "id": "spaces",
+          "type": "block",
+          "content": {
+            "mod": "spaces-cards"
+          },
           "size": {
             "weight": 1
-          },
-          "children": [
-            {
-              "id": "sidebar-switch",
-              "type": "block",
-              "content": {
-                "mod": "sidebar-switch"
-              },
-              "size": {
-                "px": 34
-              }
-            },
-            {
-              "id": "sidebar-body",
-              "type": "stack",
-              "size": {
-                "weight": 1
-              },
-              "children": [
-                {
-                  "id": "spaces",
-                  "type": "block",
-                  "content": {
-                    "mod": "spaces-nums"
-                  }
-                },
-                {
-                  "id": "agents",
-                  "type": "block",
-                  "content": {
-                    "mod": "github-agents"
-                  }
-                }
-              ],
-              "active": "spaces"
-            }
-          ]
+          }
         },
         {
           "id": "usage",

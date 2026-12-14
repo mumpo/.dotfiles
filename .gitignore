@@ -57,8 +57,6 @@ herdr-app/.config/herdr-app/themes/
 !herdr-app/.config/herdr-app/themes/
 herdr-app/.config/herdr-app/themes/*
 !herdr-app/.config/herdr-app/themes/github-*.json
-!herdr-app/.config/herdr-app/mods/spaces-nums/
-!herdr-app/.config/herdr-app/mods/sidebar-switch/
 !herdr-app/.config/herdr-app/mods/quick-jump/
 !herdr-app/.config/herdr-app/mods/github-agents/
 !herdr-app/.config/herdr-app/mods/github-files/
@@ -99,6 +97,8 @@ herdr-app/.config/herdr-app/mods/gitview-diff/*
 herdr-app/.config/herdr-app/mods/project-clone/*.d.ts
 !herdr-app/.config/herdr-app/mods/tabs-nums/
 !herdr-app/.config/herdr-app/mods/right-sidebar/
+!herdr-app/.config/herdr-app/mods/spaces-cards/
+herdr-app/.config/herdr-app/mods/spaces-cards/.avatars/
 !herdr-app/.config/herdr-app/mods/pane-nav/
 !herdr-app/.config/herdr-app/mods/workspace-palette/
 !herdr-app/.config/herdr-app/mods/github-status/

@@ -1,12 +1,12 @@
-// Quick jump: while open, the sidebar's tabs wear short letter badges (published
-// in shared "quickjump", drawn by spaces-nums) and this popup captures the keys.
-// Typing a badge jumps to that tab; a letter that starts no badge closes it.
+// Quick jump: while open, the sidebar's spaces wear short letter badges (published
+// in shared "quickjump", drawn by spaces-cards) and this popup captures the keys.
+// Typing a badge jumps to that space; a letter that starts no badge closes it.
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { props, theme, layout, spaces, run, closeOverlay, shared, setShared } from "herdr";
 
-// Home row first: the easiest letters go to the first tabs.
+// Home row first: the easiest letters go to the first spaces.
 const ALPHABET = "asdfghjklqwertyuiopzxcvbnm";
 const MODIFIERS = new Set(["shift", "control", "ctrl", "alt", "meta", "cmd", "super", "platform", "function", "capslock"]);
 
@@ -19,16 +19,7 @@ function find(node, id) {
   return null;
 }
 
-// Tabs in the order the Spaces list draws them (this computer first, then
-// machines by name; settled tabs hidden unless selected), as pane-nav steps them.
-function visibleTabs() {
-  const all = spaces();
-  const machines = [null, ...[...new Set(all.map((s) => s.machine).filter(Boolean))].sort()];
-  return machines.flatMap((m) => all.filter((s) => (s.machine ?? null) === m)
-    .flatMap((s) => (s.tabs ?? []).filter((c) => !c.settled || c.active)));
-}
-
-// One letter up to 26 tabs, else two.
+// One letter up to 26 spaces, else two.
 function labels(tabs) {
   const out = {};
   const A = ALPHABET.length;
@@ -44,13 +35,11 @@ export default class QuickJump extends View {
     this.typed = "";
     this.handle = _cx.focus_handle();
     this.handle.focus();
-    // Show the Spaces list, even when the sidebar is hidden or on Agents; put it back after.
-    const root = layout();
-    const body = find(root, "sidebar-body"), side = find(root, "sidebar");
-    this.restore = { tab: body?.active, hidden: Boolean(side?.hidden) };
-    if (body && body.active !== "spaces") run("layout.select", { stack: "sidebar-body", child: "spaces" });
+    // Show the Spaces list, even when the sidebar is hidden; put it back after.
+    const side = find(layout(), "sidebar");
+    this.restore = { hidden: Boolean(side?.hidden) };
     if (side?.hidden) run("layout.show", { id: "sidebar" });
-    this.labels = labels(visibleTabs());
+    this.labels = labels(spaces());
     this.publish();
   }
 
@@ -72,7 +61,7 @@ export default class QuickJump extends View {
     if (!hits.length) return this.done();
     const exact = hits.find(([, l]) => l === next);
     if (exact) {
-      run("tab.select", { id: exact[0] });
+      run("space.select", { id: exact[0] });
       return this.done();
     }
     this.typed = next;
@@ -83,7 +72,6 @@ export default class QuickJump extends View {
     if (shared("quickjump")?.overlay === this.given?.overlay) setShared("quickjump", null);
     // Put the sidebar back as it was.
     if (this.restore.hidden) run("layout.hide", { id: "sidebar" });
-    if (this.restore.tab && this.restore.tab !== "spaces") run("layout.select", { stack: "sidebar-body", child: this.restore.tab });
   }
 
   render() {
