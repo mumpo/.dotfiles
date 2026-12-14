@@ -332,14 +332,16 @@ export default class Chat extends View {
       cx.notify();
       // Open PR for the branch, if gh is installed and one exists.
       let pr = null;
+      const cwd = this.cwd;
       try {
-        const out = this.branch && await exec("gh", ["pr", "view", "--json", "number,url,state"], {cwd: this.cwd});
+        const out = this.branch && await exec("gh", ["pr", "view", "--json", "number,url,state"], {cwd, timeout: 10000});
         if (out && out.code === 0) {
           const info = JSON.parse(out.stdout);
           if (info.state === "OPEN" && /^https:\/\//.test(info.url)) pr = {number: info.number, url: info.url};
         }
       } catch (e) {}
-      if (pr?.url !== this.pr?.url) { this.pr = pr; cx.notify(); }
+      // The folder may have changed while gh was running.
+      if (cwd === this.cwd && pr?.url !== this.pr?.url) { this.pr = pr; cx.notify(); }
     });
   }
   loadCatalog(cx, agent = this.agent) {
