@@ -169,6 +169,13 @@
                           }
                         }
                       }
+                    },
+                    {
+                      "id": "pr",
+                      "type": "block",
+                      "content": {
+                        "mod": "pr"
+                      }
                     }
                   ],
                   "active": "files",

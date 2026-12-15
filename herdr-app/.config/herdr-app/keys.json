@@ -72,7 +72,8 @@
     "ctrl-h": "pane-nav.left",
     "ctrl-j": "pane-nav.down",
     "ctrl-k": "pane-nav.up",
-    "ctrl-l": "pane-nav.right"
+    "ctrl-l": "pane-nav.right",
+    "cmd-shift-r": "pane-nav.show-pr"
   },
   "terminal": {
     "cmd-f": "terminal.search",

@@ -6,7 +6,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { focused, layout, run, theme } from "herdr";
 
-const VIEWS = [["files", "Files", "mods/right-sidebar/files.svg"], ["changes", "Changes", "mods/right-sidebar/changes.svg"]];
+const VIEWS = [["files", "Files", "mods/right-sidebar/files.svg"], ["changes", "Changes", "mods/right-sidebar/changes.svg"], ["pr", "PR", "mods/pr/pr.svg"]];
 
 function find(node, id) {
   if (node?.id === id) return node;

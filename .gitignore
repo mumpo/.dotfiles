@@ -100,6 +100,9 @@ herdr-app/.config/herdr-app/mods/project-clone/*.d.ts
 !herdr-app/.config/herdr-app/mods/spaces-cards/
 herdr-app/.config/herdr-app/mods/spaces-cards/.avatars/
 !herdr-app/.config/herdr-app/mods/pane-nav/
+!herdr-app/.config/herdr-app/mods/pr/
+herdr-app/.config/herdr-app/mods/pr/avatars/
+herdr-app/.config/herdr-app/mods/pr/jsconfig.json
 !herdr-app/.config/herdr-app/mods/workspace-palette/
 !herdr-app/.config/herdr-app/mods/github-status/
 !herdr-app/.config/herdr-app/mods/branch-picker/

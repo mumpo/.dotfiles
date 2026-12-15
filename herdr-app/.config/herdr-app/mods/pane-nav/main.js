@@ -43,6 +43,10 @@ export default class PaneNav extends View {
         if (KEYS[c]) go(c);
         else if (c === "sidebar-up") stepSidebar(-1);
         else if (c === "sidebar-down") stepSidebar(1);
+        else if (c === "show-pr") {
+          run("layout.show", { id: "panel" });
+          run("layout.select", { stack: "panel-body", child: "pr" });
+        }
       }
     });
   }
