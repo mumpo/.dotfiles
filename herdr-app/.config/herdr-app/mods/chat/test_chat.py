@@ -334,6 +334,44 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.requests[0][0], "AskUserQuestion")
         self.assertEqual(self.requests[0][1]["questions"][0]["multiSelect"], False)
 
+    def test_subagent_events_stay_out_of_the_reply(self):
+        call = {"type":"tool_use","id":"A","name":"Agent","input":{"description":"Wait"}}
+        events = [{"type":"assistant","message":{"content":[call]}},
+                  {"type":"system","subtype":"task_started","task_id":"t1","tool_use_id":"A","description":"Wait",
+                   "subagent_type":"general-purpose","is_backgrounded":False,"prompt":"sleep"},
+                  {"type":"assistant","parent_tool_use_id":"A","message":{"model":"claude-haiku-5-5","content":[
+                      {"type":"text","text":"sub text"}]}},
+                  {"type":"system","subtype":"task_progress","task_id":"t1","tool_use_id":"A","usage":{"total_tokens":5}},
+                  {"type":"system","subtype":"task_notification","task_id":"t1","tool_use_id":"A","status":"completed",
+                   "usage":{"total_tokens":9,"duration_ms":1200},"handback_report":{"text":"done"}},
+                  {"type":"system","subtype":"task_started","task_id":"b1","owned_by_subagent":True},
+                  {"type":"result","result":"ok"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        _, updates = self.run_claude(events)
+        self.assertNotIn(("final_text", "sub text"), updates)
+        self.assertIn(("subagent", ("A", "assistant", "claude-haiku-5-5", [{"type":"text","text":"sub text"}])), updates)
+        agents = [v for k, v in updates if k == "agent"]
+        self.assertEqual([a[0] for a in agents], ["A", "A", "A"])
+        self.assertEqual((agents[0][1]["prompt"], agents[0][1]["background"], agents[0][1]["status"]), ("sleep", False, "running"))
+        self.assertEqual((agents[2][1]["status"], agents[2][1]["tokens"], agents[2][1]["elapsed"], agents[2][1]["report"]),
+                         ("completed", 9, 1200, "done"))
+
+    def test_subagent_transcript_places_tools_and_hides_the_handback(self):
+        agent = {}
+        bridge.record_subagent(agent, "user", None, [{"type":"text","text":"prompt"}])
+        bridge.record_subagent(agent, "assistant", "m", [{"type":"text","text":"Looking."}])
+        bridge.record_subagent(agent, "assistant", "m", [{"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls"}}])
+        bridge.record_subagent(agent, "user", None, [{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"x" * 5000}]}])
+        bridge.record_subagent(agent, "assistant", "m", [{"type":"tool_use","id":"h","name":"SubagentHandback","input":{"message":"All done"}}])
+        bridge.record_subagent(agent, "user", None, [{"type":"tool_result","tool_use_id":"h","content":"delivered"}])
+        log = agent["log"]
+        self.assertEqual(agent["model"], "m")
+        self.assertEqual(log["text"], "Looking.\n\nAll done")
+        self.assertEqual(list(log["tools"]), ["b"])
+        self.assertEqual(log["tools"]["b"]["pos"], len("Looking."))
+        self.assertEqual(log["tools"]["b"]["name"], "Bash")
+        self.assertLess(len(log["tools"]["b"]["content"]), 4100)
+
     def test_verdict_carries_answers(self):
         self.assertEqual(providers.verdict(True)["allow"], True)
         v = providers.verdict(dict(allow=True, answers={"q":["a"]}, updatedInput={"x":1}))

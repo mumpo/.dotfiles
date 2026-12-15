@@ -87,6 +87,8 @@ function describeTool(tool) {
       ? tool.content.map(b => b?.text ?? text(b)).join("\n") : text(tool.content);
     if (tool.name === "Bash")
       return {kind:"command", title:input.command || "", code:input.command || "", output};
+    if (isAgentTool(tool))
+      return {kind:"agent", title:input.description || tool.agent?.description || "Subagent", code:input.prompt || "", output};
     if (tool.name === "Edit") return edit(input.file_path, lineDiff(input.old_string, input.new_string));
     if (tool.name === "MultiEdit")
       return edit(input.file_path, (input.edits || []).flatMap(e => lineDiff(e.old_string, e.new_string)));
@@ -104,6 +106,40 @@ function describeTool(tool) {
   return {kind:"other", title:tool.type || "Tool", code:"", output:text(tool)};
 }
 
+const isAgentTool = tool => tool.name === "Agent" || tool.name === "Task";
+const human = s => s ? (s[0].toUpperCase() + s.slice(1)).replace(/[-_]+/g, " ") : "";
+const duration = ms => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + "s";
+  if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+  return Math.floor(s / 3600) + "h " + Math.floor(s % 3600 / 60) + "m";
+};
+// claude-haiku-5-5 → Haiku 5.5; an alias (haiku) → Haiku.
+const modelName = id => {
+  const m = /^(?:claude-)?([a-z]+)(?:-(\d+)(?:-(\d{1,2}))?)?/.exec(id || "");
+  if (!m) return id || "";
+  return human(m[1]) + (m[2] ? " " + m[2] + (m[3] ? "." + m[3] : "") : "");
+};
+const toolText = content => Array.isArray(content) ? content.map(b => b?.text ?? "").join("\n") : typeof content === "string" ? content : "";
+
+// One subagent as the UI draws it, from its Agent tool record (task events folded in by the worker).
+function agentView(id, tool, live) {
+  const a = tool.agent || {}, input = tool.input || {};
+  const background = a.background ?? Boolean(input.run_in_background);
+  let state;
+  if (a.status && a.status !== "running") state = a.status === "completed" ? "done" : a.status === "failed" ? "failed" : "stopped";
+  else if (tool.tool_use_id && !background) state = tool.is_error ? "failed" : "done";
+  else if (live) state = "running";
+  else state = a.task || !tool.tool_use_id ? "stopped" : "done";
+  const elapsed = state === "running" ? (a.started ? Date.now() - a.started : null)
+    : a.elapsed ?? (a.ended && a.started ? a.ended - a.started : null);
+  return {id, tool, state, elapsed, tokens: a.tokens ?? null, title: input.description || a.description || "Subagent",
+    type: a.type || input.subagent_type || "", prompt: a.prompt || input.prompt || "", model: a.model || input.model || "",
+    activity: a.activity || "", result: tool.tool_use_id ? toolText(tool.content) : "", endPos: a.endPos,
+    log: a.log || {text: "", tools: {}}};
+}
+const STATE_LABEL = {running: "Running", done: "Completed", failed: "Failed", stopped: "Stopped"};
+
 // The plan of an accepted ExitPlanMode call (a denied one comes back as an error).
 const acceptedPlan = tool => tool.name === "ExitPlanMode" && tool.tool_use_id && !tool.is_error ? tool.input?.plan || "" : "";
 
@@ -111,7 +147,7 @@ function groupLabel(items) {
   const counts = new Map();
   for (const d of items) counts.set(d.kind, (counts.get(d.kind) || 0) + 1);
   const plural = (c, w) => c + " " + w + (c === 1 ? "" : "s");
-  const words = {command:["ran", "command"], read:["read", "file"], edit:["edited", "file"], other:["used", "tool"]};
+  const words = {command:["ran", "command"], read:["read", "file"], edit:["edited", "file"], agent:["ran", "agent"], other:["used", "tool"]};
   if (counts.size === 1 && counts.has("other")) return "Ran " + plural(items.length, "action");
   const parts = [...counts].map(([k, c]) => words[k][0] + " " + plural(c, words[k][1]));
   const text = parts.length < 3 ? parts.join(" and ") : parts.slice(0, -1).join(", ") + ", and " + parts.at(-1);
@@ -161,6 +197,9 @@ export default class Chat extends View {
     this.sessionSearch.on("change", (_, cx) => this.loadSessions(cx, 140));
     this.sessionSearch.on("submit", (_, cx) => this.openSession(cx));
     this.scroll = ScrollHandle.new();
+    // The subagent drawer: {msg, id} of the Agent call it shows, null while closed.
+    this.drawer = null;
+    this.drawerScroll = ScrollHandle.new();
     // Following the tail, or free (the user scrolled away); unread = replies arrived while free.
     this.follow = true; this.unread = false; this.seen = "";
     if (checking()) return;
@@ -315,7 +354,7 @@ export default class Chat extends View {
     this.options = {...chat.options};
     this.agent = chat.agent;
     this.files = []; this.images = []; this.matches = []; this.edit = null;
-    this.menu = null; this.confirm = null; this.expanded = {};
+    this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null;
     this.input.set_value("");
     if (chat.title !== "Chat" && this.currentTitle() === "Chat") this.rename(chat.title);
   }
@@ -541,6 +580,11 @@ export default class Chat extends View {
       cx.stop_propagation();
       return;
     }
+    if (this.drawer && event.key === "escape" && this.menu !== "agent-switcher") {
+      this.closeDrawer(cx);
+      cx.stop_propagation();
+      return;
+    }
     if (this.sessions) {
       if (event.key === "escape") this.closeSessions(cx);
       else if (event.key === "up" || event.key === "down") this.moveSession(event.key === "up" ? -1 : 1);
@@ -683,7 +727,7 @@ export default class Chat extends View {
   actions(items, key, running) {
     const t = theme(), mono = settings().font_family, dim = t.dim;
     const icon = (file, size = 16) => svg("mods/chat/" + file).size(size).flex_none();
-    const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "pencil.svg" : k === "read" ? "eye.svg" : "tool.svg";
+    const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "pencil.svg" : k === "read" ? "eye.svg" : k === "agent" ? "robot.svg" : "tool.svg";
     const tail = () => running ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900) : icon("check.svg", 14);
     const title = (d, inline) => {
       if (!d.label) return div().min_w(0).text_size(14).truncate().child(oneLine(d));
@@ -739,7 +783,8 @@ export default class Chat extends View {
     }
     const open = this.expanded["g" + key];
     const kinds = new Set(items.map(d => d.kind));
-    const headIcon = kinds.size === 1 && kinds.has("command") ? "terminal.svg" : kinds.size === 1 && kinds.has("other") ? "tool.svg" : "wrench.svg";
+    const headIcon = kinds.size === 1 && kinds.has("command") ? "terminal.svg" : kinds.size === 1 && kinds.has("agent") ? "robot.svg"
+      : kinds.size === 1 && kinds.has("other") ? "tool.svg" : "wrench.svg";
     group.child(h_flex().id("tools-" + key).gap(8).items_center().py(2).cursor_pointer().text_color(dim)
       .hover(s => s.text_color(t.foreground))
       .on_click((_, cx) => { this.expanded["g" + key] = !open; cx.notify(); })
@@ -780,6 +825,199 @@ export default class Chat extends View {
         .child(TextView.markdown("plan-msg-" + id, plan).font_family(FONT).raw_html(false).selectable(true)
           .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }))));
   }
+  // A reply's text with its actions where they happened: slice the text at each action's recorded
+  // position and put consecutive actions into one group. `msg` (the message index) turns Agent calls
+  // into subagent rows; without it (a subagent's own transcript) they are plain actions.
+  body(box, m, key, live, msg) {
+    const text = m.text || "", end = text.length;
+    const groups = [], agentGroups = [];
+    for (const [id, tool] of Object.entries(m.tools || {})) {
+      const pos = Math.min(tool.pos || 0, end), last = groups.at(-1);
+      if (msg != null && isAgentTool(tool)) {
+        // Agents launched together (same spot in the text) share one group.
+        const view = agentView(id, tool, live), group = agentGroups.at(-1);
+        if (group && group.start === pos) group.agents.push(view);
+        else agentGroups.push({start:pos, agents:[view]});
+        continue;
+      }
+      const plan = acceptedPlan(tool);
+      // The approved plan replaces its tool row and ends the group, so it sits where it was approved.
+      if (plan) groups.push({pos, items:[], raw:[], plan, closed:true, id});
+      else if (last && last.pos === pos && !last.closed) { last.items.push(describeTool(tool)); last.raw.push(tool); }
+      else groups.push({pos, items:[describeTool(tool)], raw:[tool], id});
+    }
+    // A running group rides the end of the streaming text; once every agent in it is done it settles
+    // where the reply had got to when the last one finished.
+    for (const g of agentGroups) {
+      g.running = g.agents.some(a => a.state === "running");
+      g.pos = g.running ? end : Math.min(end, Math.max(g.start, ...g.agents.map(a => a.endPos ?? g.start)));
+      g.id = "a" + g.agents[0].id;
+    }
+    const all = [...groups, ...agentGroups].map((g, n) => [g, n]).sort((x, y) => x[0].pos - y[0].pos || x[1] - y[1]).map(x => x[0]);
+    const lastActions = groups.filter(g => g.items.length).at(-1);
+    // A Claude tool is pending until its result; Codex items carry no result id, so the position decides.
+    const pending = tool => tool.type === "tool_use" || tool.type === "tool_result" ? !tool.tool_use_id : true;
+    const markdown = (s, id) => {
+      // Preserve whole Markdown blocks for the native renderer; add copy buttons at fenced blocks.
+      s.split(/(^`{3,}[^\n]*\n[\s\S]*?^`{3,}[ \t]*(?=\n|$))/gm).forEach((part, j) => {
+        if (!part.trim()) return;
+        box.child(TextView.markdown("msg-" + id + "-" + j, part).font_family(FONT).raw_html(false).selectable(true)
+          .on_link_click((url,cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }));
+        if (j % 2) box.child(button("Copy code", cx => cx.write_to_clipboard(part.replace(/^[^\n]*\n/, "").replace(/\n?`{3,}[ \t]*$/, "")), "copy-" + id + "-" + j));
+      });
+    };
+    let from = 0;
+    for (const g of all) {
+      markdown(text.slice(from, g.pos), key + "-" + from);
+      const k = key + "-" + g.id;
+      if (g.agents) box.child(this.agentsBlock(g.agents, k, msg));
+      else if (g.items.length) box.child(this.actions(g.items, k,
+        live && g === lastActions && g.pos >= text.trimEnd().length && g.raw.some(pending)));
+      if (g.plan) box.child(this.planCard(g.plan, k));
+      from = Math.max(from, g.pos);
+    }
+    markdown(text.slice(from), key + "-end");
+    // Codex proposes the plan as an item, not a tool call: its approval comes at the end of the turn.
+    if (m.plan && !groups.some(g => g.plan)) box.child(this.planCard(m.plan, key + "-end"));
+    return box;
+  }
+  // The status mark after a subagent's name: a spinner while it works, a check once done.
+  agentMark(state) {
+    const t = theme();
+    if (state === "running") return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
+    if (state === "done") return svg("mods/chat/check.svg").size(14).flex_none();
+    return svg("mods/chat/close.svg").size(12).flex_none().text_color(state === "failed" ? t.ansi1 : t.dim);
+  }
+  agentMeta(parts) {
+    const shown = parts.filter(Boolean);
+    return shown.length ? [div().flex_none().text_color(theme().dim).child("· " + shown.join(" · "))] : [];
+  }
+  // Orca-style subagent rows: one agent is a single row; several launched together fold under
+  // "Kicked off N subagents". Each row opens the agent's drawer; the eye shows on hover.
+  agentsBlock(agents, key, msg) {
+    const t = theme(), dim = t.dim;
+    const robot = () => svg("mods/chat/robot.svg").size(16).flex_none();
+    const row = (a, k) => {
+      const hovered = this.agentHover === k;
+      return h_flex().id("agent-" + k).gap(8).items_center().py(4).w_full().cursor_pointer().rounded(6)
+        .text_color(dim).hover(s => s.text_color(t.foreground))
+        .on_hover((h, cx) => { if (h) this.agentHover = k; else if (this.agentHover === k) this.agentHover = null; cx.notify(); })
+        .on_click((_, cx) => this.openDrawer(msg, a.id, cx))
+        .child(robot())
+        .child(div().min_w(0).truncate().text_size(14).text_color(t.foreground).child(a.title))
+        .child(this.agentMark(a.state))
+        .children(this.agentMeta([a.state === "stopped" ? "Stopped" : a.state === "failed" ? "Failed" : null,
+          a.elapsed != null ? duration(a.elapsed) : null, a.tokens != null ? kilo(a.tokens) + " tokens" : null]))
+        .child(div().flex_1())
+        .child(div().id("agent-open-" + k).p(4).rounded(6).flex_none().text_color(dim).opacity(hovered ? 1 : 0)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Open " + a.title)
+          .on_click((_, cx) => { cx.stop_propagation(); this.openDrawer(msg, a.id, cx); })
+          .child(svg("mods/chat/eye.svg").size(14)));
+    };
+    const block = v_flex().gap(2).w_full();
+    if (agents.length === 1) return block.child(row(agents[0], key + "-0"));
+    const open = this.expanded["ag" + key];
+    const working = agents.filter(a => a.state === "running").length;
+    const elapsed = Math.max(...agents.map(a => a.elapsed ?? 0));
+    const tokens = agents.reduce((n, a) => n + (a.tokens ?? 0), 0);
+    block.child(h_flex().id("agents-" + key).gap(8).items_center().py(4).cursor_pointer().text_color(dim)
+      .hover(s => s.text_color(t.foreground))
+      .on_click((_, cx) => { this.expanded["ag" + key] = !open; cx.notify(); })
+      .child(robot())
+      .child(div().text_size(14).text_color(t.foreground).child("Kicked off " + agents.length + " subagents"))
+      .child(this.agentMark(working ? "running" : agents.every(a => a.state === "done") ? "done" : "stopped"))
+      .children(this.agentMeta([working ? working + " working" : null, elapsed ? duration(elapsed) : null,
+        tokens ? kilo(tokens) + " tokens" : null]))
+      .child(svg("mods/chat/" + (open ? "chevron-down.svg" : "chevron-right.svg")).size(14).flex_none()));
+    if (open) block.child(v_flex().gap(0).ml(8).pl(14).border_l(1).border_color(t.border)
+      .children(agents.map((a, n) => row(a, key + "-" + n))));
+    return block;
+  }
+  openDrawer(msg, id, cx) {
+    this.drawer = {msg, id};
+    this.drawerScroll.scroll_to_item(0);
+    this.menu = null;
+    cx.notify();
+  }
+  closeDrawer(cx) {
+    this.drawer = null;
+    this.input.focus();
+    cx.notify();
+  }
+  // Every subagent of the conversation, newest turn last, for the drawer's switcher and the composer count.
+  allAgents() {
+    const c = this.chat, out = [];
+    (c?.messages || []).forEach((m, i) => {
+      if (m.role !== "assistant") return;
+      const live = Boolean(c.job) && i === c.messages.length - 1;
+      for (const [id, tool] of Object.entries(m.tools || {})) if (isAgentTool(tool)) out.push({msg:i, ...agentView(id, tool, live)});
+    });
+    return out;
+  }
+  // The bottom drawer: one subagent's status, prompt, transcript and result.
+  drawerView(t) {
+    const c = this.chat, {msg, id} = this.drawer;
+    const m = c?.messages?.[msg], tool = m?.tools?.[id];
+    if (!tool) return null;
+    const live = Boolean(c.job) && msg === c.messages.length - 1;
+    const a = agentView(id, tool, live);
+    const model = modelName(a.model || c.model);
+    const others = this.allAgents();
+    const statusIcon = a.state === "running"
+      ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
+      : svg("mods/chat/" + (a.state === "done" ? "circle-check.svg" : "circle-x.svg")).size(16).flex_none()
+        .text_color(a.state === "done" ? "#2ea043" : a.state === "failed" ? t.ansi1 : t.dim);
+    const switcher = v_flex().id("agent-switcher").font_family(FONT).w(320).max_h(320).overflow_y_scrollbar().p(6)
+      .rounded(10).border(1).border_color(t.border).bg(t.background);
+    others.forEach((o, n) => switcher.child(h_flex().id("agent-pick-" + n).h(32).px(10).gap(8).rounded(6).items_center()
+      .cursor_pointer().text_size(13).hover(s => s.bg(t.hover)).when(o.msg === msg && o.id === id, el => el.bg(t.selected))
+      .on_click((_, cx) => this.openDrawer(o.msg, o.id, cx))
+      .child(div().text_color(t.dim).child(svg("mods/chat/robot.svg").size(14).flex_none()))
+      .child(div().flex_1().min_w(0).truncate().child(o.title))
+      .child(div().text_color(t.dim).child(this.agentMark(o.state)))));
+    const header = h_flex().px(20).py(12).gap(10).items_start().border_b(1).border_color(t.border)
+      .child(div().pt(4).child(statusIcon))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .child(div().min_w(0).truncate().text_size(16).font_semibold().child(a.title))
+          .when(others.length > 1, el => el.child(Popover.new("pop-agent-switcher").open(this.menu === "agent-switcher").anchor("top_left")
+            .on_open_change((open, cx) => { this.menu = open ? "agent-switcher" : this.menu === "agent-switcher" ? null : this.menu; cx.notify(); })
+            .trigger(div().id("agent-switch").p(2).rounded(6).cursor_pointer().text_color(t.muted)
+              .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Other subagents")
+              .child(svg("mods/chat/chevron-down.svg").size(16)))
+            .content(switcher)))
+          .when(Boolean(a.type), el => el.child(div().flex_none().px(8).rounded(10).border(1).border_color(t.border)
+            .text_size(12).text_color(t.muted).child(human(a.type)))))
+        .child(h_flex().gap(6).text_size(13).text_color(t.dim)
+          .child(div().child([STATE_LABEL[a.state], a.elapsed != null ? duration(a.elapsed) : null, model || null,
+            a.tokens != null ? kilo(a.tokens) + " tokens" : null].filter(Boolean).join(" · ")))))
+      .child(div().id("drawer-close").p(4).rounded(6).cursor_pointer().text_color(t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Close")
+        .on_click((_, cx) => this.closeDrawer(cx)).child(svg("mods/chat/close.svg").size(16)));
+    const content = v_flex().w_full().max_w(1080).self_center().gap(8).py(16);
+    if (a.prompt) content.child(v_flex().w_full().mb(8).px(16).py(12).gap(4).rounded(12).border_1().border_color(t.border).bg(t.surface)
+      .child(div().text_size(13).text_color(t.dim).child("Prompt"))
+      .child(TextView.markdown("agent-prompt-" + id, a.prompt).font_family(FONT).raw_html(false).selectable(true)));
+    this.body(content, a.log, "sub-" + id, a.state === "running");
+    if (a.state === "running") content.child(h_flex().gap(8).items_center().text_size(13).text_color(t.dim)
+      .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
+      .child(div().child(a.activity && a.activity !== a.title ? a.activity : "Working…")));
+    if (a.result) content.child(v_flex().w_full().mt(8).pl(14).gap(4).border_l(2).border_color(t.border)
+      .child(div().text_size(13).text_color(t.dim).child("Result"))
+      .child(TextView.markdown("agent-result-" + id, a.result.replace(/\n/g, "  \n")).font_family(FONT).raw_html(false).selectable(true)
+        .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); })));
+    const drawer = v_flex().id("agent-drawer").absolute().left(0).right(0).bottom(0).h("82%").font_family(FONT)
+      .bg(t.background).text_color(t.foreground).text_size(14).rounded_t(14).border_t(1).border_color(t.border).shadow_lg()
+      .on_click((_, cx) => cx.stop_propagation())
+      .child(header)
+      .child(div().id("agent-drawer-body").flex_1().min_h(0).px(24).overflow_y_scrollbar().track_scroll(this.drawerScroll)
+        .child(content));
+    return div().id("agent-backdrop").absolute().top(0).left(0).right(0).bottom(0).bg("#00000066")
+      .on_mouse_down("left", (_, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_, cx) => cx.stop_propagation())
+      .on_click((_, cx) => this.closeDrawer(cx))
+      .child(drawer);
+  }
   reply(m, i) {
     const t = theme();
     const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
@@ -789,37 +1027,8 @@ export default class Chat extends View {
       for (const f of m.images || []) box.child(h_flex().self_end().gap(5).items_center().text_size(11).text_color(t.dim)
         .child(svg("mods/chat/image.svg").size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
     } else {
-      // Actions sit where they happened: slice the text at each action's recorded
-      // position and put consecutive actions into one group.
       const live = this.chat.job && i === this.chat.messages.length - 1;
-      const tools = Object.values(m.tools || {}), groups = [];
-      for (const tool of tools) {
-        const pos = Math.min(tool.pos || 0, m.text.length), last = groups.at(-1);
-        const plan = acceptedPlan(tool);
-        // The approved plan replaces its tool row and ends the group, so it sits where it was approved.
-        if (plan) groups.push({pos, items:[], plan, closed:true});
-        else if (last && last.pos === pos && !last.closed) last.items.push(describeTool(tool));
-        else groups.push({pos, items:[describeTool(tool)]});
-      }
-      const markdown = (text, id) => {
-        // Preserve whole Markdown blocks for the native renderer; add copy buttons at fenced blocks.
-        text.split(/(^`{3,}[^\n]*\n[\s\S]*?^`{3,}[ \t]*(?=\n|$))/gm).forEach((s, j) => {
-          if (!s.trim()) return;
-          box.child(TextView.markdown("msg-" + id + "-" + j, s).font_family(FONT).raw_html(false).selectable(true)
-            .on_link_click((url,cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }));
-          if (j % 2) box.child(button("Copy code", cx => cx.write_to_clipboard(s.replace(/^[^\n]*\n/, "").replace(/\n?`{3,}[ \t]*$/, "")), "copy-" + id + "-" + j));
-        });
-      };
-      let from = 0;
-      groups.forEach((g, n) => {
-        markdown(m.text.slice(from, g.pos), i + "-" + n);
-        if (g.items.length) box.child(this.actions(g.items, i + "-" + n, live && n === groups.length - 1 && g.pos >= m.text.trimEnd().length));
-        if (g.plan) box.child(this.planCard(g.plan, i + "-" + n));
-        from = g.pos;
-      });
-      markdown(m.text.slice(from), i + "-end");
-      // Codex proposes the plan as an item, not a tool call: its approval comes at the end of the turn.
-      if (m.plan && !groups.some(g => g.plan)) box.child(this.planCard(m.plan, i + "-end"));
+      this.body(box, m, String(i), live, i);
     }
     const running = m.role === "assistant" && this.chat.job && !this.chat.approval && i === this.chat.messages.length - 1;
     if (running && (m.status || !m.text)) {
@@ -1122,10 +1331,8 @@ export default class Chat extends View {
     for (const group of [this.images,this.files]) group.forEach((s,i) =>
       composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
     composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
-    // Subagents still running: Task/Agent tool calls of the live turn that have no result yet.
-    const last = c?.messages[c.messages.length - 1];
-    const subagents = c?.job && last?.role === "assistant"
-      ? Object.values(last.tools || {}).filter(x => x.type === "tool_use" && (x.name === "Task" || x.name === "Agent")).length : 0;
+    // Subagents still running in the live turn (a background one has its launch result long before it finishes).
+    const subagents = c?.job ? this.allAgents().filter(a => a.state === "running").length : 0;
     const controls = h_flex().items_center().gap(4);
     // Popups live in the host's overlay layer (Popover), above everything in the window,
     // pinned above their trigger. The open state is this.menu, so select() closes them.
@@ -1208,6 +1415,9 @@ export default class Chat extends View {
         .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))));
     root.child(h_flex().w_full().px(24).pb(14).justify_center()
       .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
+    const drawer = this.drawer && this.drawerView(t);
+    if (this.drawer && !drawer) this.drawer = null;
+    if (drawer) root.relative().child(drawer);
     return this.sessions ? root.relative().child(this.sessionsModal(t)) : root;
   }
 }

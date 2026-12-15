@@ -63,6 +63,18 @@ def worker(db, key, job):
                     # Text length at arrival lets the UI interleave actions with the text.
                     tools[ident] = {"pos": len(reply["text"].rstrip())}
                 tools[ident].update(item)
+            elif kind == "agent":
+                ident, info = value
+                tool = reply.setdefault("tools", {}).setdefault(ident, {"pos": len(reply["text"].rstrip())})
+                agent = tool.setdefault("agent", {})
+                agent.update(info)
+                if "ended" in info:
+                    # Where the reply had got to when the agent finished: its row settles there.
+                    agent["endPos"] = len(reply["text"].rstrip())
+            elif kind == "subagent":
+                parent, role, model, blocks = value
+                tool = reply.setdefault("tools", {}).setdefault(parent, {"pos": len(reply["text"].rstrip())})
+                record_subagent(tool.setdefault("agent", {}), role, model, blocks)
         change(apply)
 
     def ask(name, details):
@@ -103,6 +115,41 @@ def worker(db, key, job):
                 stop(chat)
                 chat["error"] = str(exc)
                 save(db, chat)
+
+
+SUBAGENT_OUTPUT = 4000
+
+
+def record_subagent(agent, role, model, blocks):
+    """Fold one subagent message into its transcript: text, and its tools placed in that text like a reply's."""
+    log = agent.setdefault("log", {"text": "", "tools": {}, "hidden": []})
+    if model:
+        agent["model"] = model
+    if not isinstance(blocks, list):
+        return
+    def say(text):
+        if text and text.strip():
+            log["text"] = (log["text"].rstrip() + "\n\n" if log["text"].strip() else "") + text.strip()
+    for b in blocks:
+        kind = b.get("type")
+        if role == "assistant" and kind == "text":
+            say(b.get("text", ""))
+        elif role == "assistant" and kind == "tool_use":
+            if b.get("name") == "SubagentHandback":
+                # The handback is the agent's final word to its caller: show it as its text.
+                say(str((b.get("input") or {}).get("message", "")))
+                log["hidden"].append(b.get("id"))
+            else:
+                log["tools"].setdefault(b["id"], {"pos": len(log["text"].rstrip())}).update(b)
+        elif role == "user" and kind == "tool_result" and b.get("tool_use_id") not in log["hidden"]:
+            result = dict(b)
+            content = result.get("content")
+            if isinstance(content, list):
+                content = "\n".join(c.get("text", "") for c in content if isinstance(c, dict))
+            if isinstance(content, str) and len(content) > SUBAGENT_OUTPUT:
+                content = content[:SUBAGENT_OUTPUT] + "\n…"
+            result["content"] = content
+            log["tools"].setdefault(b["tool_use_id"], {"pos": len(log["text"].rstrip())}).update(result)
 
 
 def append_turn(chat, message):

@@ -337,6 +337,30 @@ def worktree_cwd(content):
     return None
 
 
+def agent_info(event):
+    """What a task_* event says about a subagent, keyed for the chat's Agent tool record."""
+    usage = event.get("usage") or {}
+    now = int(time.time() * 1000)
+    info = {"task": event.get("task_id")}
+    if usage.get("total_tokens") is not None:
+        info["tokens"] = usage["total_tokens"]
+    if usage.get("duration_ms") is not None:
+        info["elapsed"] = usage["duration_ms"]
+    subtype = event["subtype"]
+    if subtype == "task_started":
+        info.update(started=now, background=bool(event.get("is_backgrounded")),
+                    description=event.get("description") or "", type=event.get("subagent_type") or "",
+                    prompt=event.get("prompt") or "", status="running")
+    elif subtype == "task_progress":
+        info["activity"] = event.get("description") or ""
+    else:
+        info.update(status=event.get("status") or "completed", ended=now)
+        report = (event.get("handback_report") or {}).get("text")
+        if report:
+            info["report"] = report
+    return info
+
+
 def claude(chat, update, alive, ask, queued=lambda: False):
     opts = chat["options"]
     args = ["claude", "-p", "--verbose", "--input-format","stream-json","--output-format","stream-json",
@@ -375,6 +399,16 @@ def claude(chat, update, alive, ask, queued=lambda: False):
                     return
                 continue
             kind = event["type"]
+            parent = event.get("parent_tool_use_id")
+            if parent and kind in ("assistant", "user", "stream_event"):
+                # A subagent's own conversation: it belongs to its Agent call, not to this reply.
+                if kind != "stream_event":
+                    update("subagent", (parent, kind, event.get("message", {}).get("model"),
+                                        event.get("message", {}).get("content", [])))
+                continue
+            if kind == "system" and event.get("subtype") in ("task_started", "task_progress", "task_notification") \
+                    and event.get("tool_use_id") and not event.get("owned_by_subagent"):
+                update("agent", (event["tool_use_id"], agent_info(event)))
             if kind == "system" and event.get("subtype") == "init":
                 update("native", event["session_id"])
                 update("commands", event.get("slash_commands", []))
