@@ -125,7 +125,7 @@ export default class SpacesCards extends View {
       // Open PR for the branch, if gh is installed and one exists. A failed lookup (offline) keeps the last answer.
       let pr = this.git[key]?.pr ?? null;
       if (gh && branch.code === 0) {
-        const out = await exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd, on, timeout: 10000 }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
+        const out = await exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd, on, timeout: 10000 }).catch(() => null);
         if (out?.code === 0) {
           try {
             const info = JSON.parse(out.stdout);
