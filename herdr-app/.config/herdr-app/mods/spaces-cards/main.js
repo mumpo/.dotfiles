@@ -122,11 +122,22 @@ export default class SpacesCards extends View {
       ]);
       const [ahead, behind] = counts.code === 0 ? counts.stdout.trim().split(/\s+/).map(Number) : [0, 0];
       const gh = remote.code === 0 ? remote.stdout.trim().match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/) : null;
+      // Open PR for the branch, if gh is installed and one exists. A failed lookup (offline) keeps the last answer.
+      let pr = this.git[key]?.pr ?? null;
+      if (gh && branch.code === 0) {
+        const out = await exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd, on, timeout: 10000 }).catch(() => null);
+        if (out?.code === 0) {
+          try {
+            const info = JSON.parse(out.stdout);
+            pr = info.state === "OPEN" && /^https:\/\//.test(info.url) ? { number: info.number, url: info.url } : null;
+          } catch { pr = null; }
+        } else if (out) pr = null;
+      } else pr = null;
       this.git[key] = {
         name: gh?.[2] ?? (repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "")),
         owner: gh?.[1] ?? null,
         branch: branch.code === 0 ? branch.stdout.trim() : "(detached)",
-        ahead, behind,
+        ahead, behind, pr,
         linked: repo !== `${root}/.git`,
       };
       if (gh) this.avatar(gh[1], cx);
@@ -233,7 +244,13 @@ export default class SpacesCards extends View {
         .children([this.status(s, t)].filter(Boolean)))
       .when(Boolean(g), (el) => el.child(h_flex().gap(5).items_center().text_size(12).text_color(t.dim)
         .when(g.linked, (el) => el.child(svg(`${ICON}/worktree.svg`).size(12).flex_none()))
-        .child(div().min_w(0).truncate().child(g.branch))))
+        .child(div().min_w(0).truncate().child(g.branch))
+        .when(Boolean(g.pr), (el) => el.child(h_flex().id(`pr-${s.id}`).gap(2).items_center().flex_none().text_color("#58a6ff").cursor_pointer().hover((st) => st.text_color("#79c0ff"))
+          .tooltip(`Open pull request #${g.pr.number}`)
+          .on_mouse_down("left", stop)
+          .on_click((_e, cx) => { stop(_e, cx); cx.open_url(g.pr.url); })
+          .child(svg(`${ICON}/pr.svg`).size(12).flex_none())
+          .child(div().child(`#${g.pr.number}`)))))
       .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))))
       .children([this.badge(s, t)].filter(Boolean));
   }
