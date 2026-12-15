@@ -70,6 +70,10 @@ export default class SpacesCards extends View {
     this.pending = new Set();
     this.watching = new Set();
     this.avatars = {}; // owner -> "ready" | "missing" | "loading"
+    this.press = null; // left press on a card: { id, x, y }
+    this.drag = null; // id of the space being dragged
+    this.over = null; // id of the space under the pointer while dragging
+    this.moved = false; // a drag happened since the last press: swallow its click
     if (checking()) return;
     cx.timer.every(1000, (cx) => this.poll(cx));
   }
@@ -199,10 +203,22 @@ export default class SpacesCards extends View {
       .child(div().child(String(n)))
       .child(tint ? svg(icon).size(12) : image(icon).size(12));
     const stop = (_e, cx) => cx.stop_propagation();
+    // Drop target: only within the dragged space's machine, as space.move does.
+    const from = this.drag ? spaces().findIndex((x) => x.id === this.drag) : -1;
+    const target = this.drag && this.over === s.id && s.id !== this.drag;
+    const after = target && from < i;
     return v_flex().id(`space-${s.id}`).relative().flex_none().px(10).py(8).gap(3).rounded(8).cursor_pointer()
       .when(s.active, (el) => el.bg(t.selected))
-      .when(!s.active, (el) => el.hover((st) => st.bg(t.hover)))
-      .on_click(() => run("space.select", { id: s.id }))
+      .when(!s.active && !this.drag, (el) => el.hover((st) => st.bg(t.hover)))
+      .when(this.drag === s.id, (el) => el.opacity(0.5))
+      .on_mouse_down("left", (e) => { this.moved = false; this.press = { id: s.id, x: e.position.x, y: e.position.y }; })
+      .on_mouse_move((_e, cx) => {
+        if (!this.drag || this.over === s.id) return;
+        const dragged = spaces().find((x) => x.id === this.drag);
+        this.over = (dragged?.machine ?? null) === (s.machine ?? null) ? s.id : null;
+        cx.notify();
+      })
+      .on_click(() => { if (!this.moved) run("space.select", { id: s.id }); })
       .on_mouse_down("right", (_e, cx) => { stop(_e, cx); openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } }); })
       .child(h_flex().gap(8).items_center().text_size(12.5).text_color(t.muted)
         .child(this.mark(g, t))
@@ -218,7 +234,35 @@ export default class SpacesCards extends View {
       .when(Boolean(g), (el) => el.child(h_flex().gap(5).items_center().text_size(12).text_color(t.dim)
         .when(g.linked, (el) => el.child(svg(`${ICON}/worktree.svg`).size(12).flex_none()))
         .child(div().min_w(0).truncate().child(g.branch))))
+      .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))))
       .children([this.badge(s, t)].filter(Boolean));
+  }
+
+  dragMove(e, cx) {
+    if (!this.press || e.pressed_button !== "left") {
+      if (this.press || this.drag) this.endDrag(cx);
+      return;
+    }
+    if (!this.drag && Math.hypot(e.position.x - this.press.x, e.position.y - this.press.y) > 5) {
+      this.drag = this.press.id;
+      this.moved = true;
+      cx.notify();
+    }
+  }
+
+  dragEnd(cx) {
+    const { drag, over } = this;
+    if (drag && over && over !== drag) {
+      const index = spaces().findIndex((x) => x.id === over);
+      if (index >= 0) run("space.move", { id: drag, index });
+    }
+    this.endDrag(cx);
+  }
+
+  endDrag(cx) {
+    const had = this.drag;
+    this.press = this.drag = this.over = null;
+    if (had) cx.notify();
   }
 
   // The rail: one avatar per space.
@@ -247,6 +291,8 @@ export default class SpacesCards extends View {
           .on_click(() => run("mod.open", { name: "chat-space" })).child(svg(`${ICON}/plus.svg`).size(14))))
       .child(v_flex().id("spaces-list").flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).gap(2).overflow_y_scrollbar()
         .when(collapsed, (el) => el.items_center())
+        .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
+        .on_window_mouse_up("left", (_e, cx) => this.dragEnd(cx))
         .children(list.map((s, i) => collapsed ? this.cell(s, ps, t) : this.card(s, i, ps, t))));
   }
 }
