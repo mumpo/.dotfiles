@@ -125,7 +125,7 @@ export default class SpacesCards extends View {
       // Open PR for the branch, if gh is installed and one exists. A failed lookup (offline) keeps the last answer.
       let pr = this.git[key]?.pr ?? null;
       if (gh && branch.code === 0) {
-        const out = await exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd, on, timeout: 10000 }).catch(() => null);
+        const out = await exec("gh", ["pr", "view", "--json", "number,url,state"], { cwd, on, timeout: 10000 }).catch((e) => ({ code: -1, stdout: "", stderr: String(e) }));
         if (out?.code === 0) {
           try {
             const info = JSON.parse(out.stdout);
@@ -250,7 +250,7 @@ export default class SpacesCards extends View {
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => { stop(_e, cx); cx.open_url(g.pr.url); })
           .child(svg(`${ICON}/pr.svg`).size(12).flex_none())
-          .child(div().child(`#${g.pr.number}`)))))
+          .child(div().child(`#${g.pr.number}`))))))
       .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))))
       .children([this.badge(s, t)].filter(Boolean));
   }
