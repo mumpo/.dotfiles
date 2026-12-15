@@ -18,10 +18,11 @@ from history import models, native_commands
 
 
 @contextmanager
-def transport(args, cwd):
+def transport(args, cwd, env=None):
     with tempfile.TemporaryFile() as errors:
         proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=errors, start_new_session=True, text=True)
+                                stderr=errors, start_new_session=True, text=True,
+                                env=dict(os.environ, **env) if env else None)
         events = queue.Queue()
 
         def reader():
@@ -40,11 +41,13 @@ def transport(args, cwd):
             proc.stdin.write(json.dumps(obj) + "\n")
             proc.stdin.flush()
 
-        def incoming(alive, cancel=None):
+        def incoming(alive, cancel=None, tick=False):
             while alive():
                 try:
                     event = events.get(timeout=.15)
                 except queue.Empty:
+                    if tick:
+                        yield None
                     continue
                 if isinstance(event, Exception):
                     raise event
@@ -334,7 +337,7 @@ def worktree_cwd(content):
     return None
 
 
-def claude(chat, update, alive, ask):
+def claude(chat, update, alive, ask, queued=lambda: False):
     opts = chat["options"]
     args = ["claude", "-p", "--verbose", "--input-format","stream-json","--output-format","stream-json",
             "--include-partial-messages", "--permission-prompt-tool", "stdio"]
@@ -352,18 +355,46 @@ def claude(chat, update, alive, ask):
     for path in images:
         content.append({"type":"image","source":{"type":"base64","media_type":mimetypes.guess_type(path)[0],
                        "data":base64.b64encode(Path(path).read_bytes()).decode()}})
-    with transport(args, chat["cwd"]) as (send, incoming):
+    # session_state_changed (idle/running) is the CLI's own signal that the turn is over, background agents included.
+    with transport(args, chat["cwd"], {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"}) as (send, incoming):
         send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
               "session_id":chat["native"] or ""})
+        # `result` ends a model turn, not the work: background agents keep running and report back as a follow-up
+        # turn on this same process. Killing it on the first `result` would stop them, so wait for them here.
+        background = set()
+        resulted = idle = False
+        states = False
+        def waiting():
+            update("status", "Waiting for %d background agent%s…" % (len(background), "" if len(background) == 1 else "s"))
         def cancel():
             send({"type":"control_request", "request_id":str(uuid.uuid4()), "request":{"subtype":"interrupt"}})
-        for event in incoming(alive, cancel):
+        for event in incoming(alive, cancel, tick=True):
+            if event is None:
+                # Quiet: a message the user queued while we wait for background agents ends the wait.
+                if resulted and queued():
+                    return
+                continue
             kind = event["type"]
             if kind == "system" and event.get("subtype") == "init":
                 update("native", event["session_id"])
                 update("commands", event.get("slash_commands", []))
                 if event.get("model"):
                     update("model", event["model"])
+            elif kind == "system" and event.get("subtype") == "task_started":
+                if event.get("is_backgrounded") and not event.get("owned_by_subagent"):
+                    background.add(event["task_id"])
+                    if resulted:
+                        waiting()
+            elif kind == "system" and event.get("subtype") == "task_notification":
+                background.discard(event.get("task_id"))
+                if resulted and background:
+                    waiting()
+                else:
+                    # A report triggers a follow-up turn on this process; the next `result` is the one that counts.
+                    resulted = False
+            elif kind == "system" and event.get("subtype") == "session_state_changed":
+                states = True
+                idle = event.get("state") == "idle"
             elif kind == "control_request":
                 req = event["request"]
                 if req["subtype"] == "can_use_tool":
@@ -429,9 +460,9 @@ def claude(chat, update, alive, ask):
                     raise RuntimeError(event.get("result") or str(event.get("errors", "Claude failed")))
                 if event.get("result"):
                     update("final_text", event["result"])
-                # The context meter comes from the same process; wait for its answer, then finish.
-                send({"type":"control_request", "request_id":"context", "request":{"subtype":"get_context_usage"}})
-
+                resulted = True
+                if background:
+                    waiting()
             elif kind == "control_response" and event["response"].get("request_id") == "context":
                 reply = event["response"]
                 if reply.get("subtype") == "success":
@@ -439,3 +470,8 @@ def claude(chat, update, alive, ask):
                     update("context", dict(used=usage["totalTokens"], max=usage["maxTokens"],
                                            categories=[dict(name=c["name"], tokens=c["tokens"], kind=c["kind"]) for c in usage["categories"]]))
                 return
+            # Over once the CLI says idle (it knows about its background agents); without that signal, once none are left.
+            if resulted and (idle if states else not background):
+                # The context meter comes from the same process; wait for its answer, then finish.
+                resulted = False
+                send({"type":"control_request", "request_id":"context", "request":{"subtype":"get_context_usage"}})

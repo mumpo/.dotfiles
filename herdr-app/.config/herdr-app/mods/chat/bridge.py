@@ -81,8 +81,10 @@ def worker(db, key, job):
     try:
         while alive():
             chat = read(db, key)
-            runner = providers.codex if chat["agent"] == "codex" else providers.claude
-            runner(chat, update, alive, ask)
+            if chat["agent"] == "codex":
+                providers.codex(chat, update, alive, ask)
+            else:
+                providers.claude(chat, update, alive, ask, lambda: bool(read(db, key)["queue"]))
             def advance(c):
                 if c["queue"]:
                     finish(c)

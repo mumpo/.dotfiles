@@ -138,8 +138,8 @@ class Protocol(unittest.TestCase):
     def simulate(self, agent, events, allow, options=None, model_list=None):
         sent, updates, requests = [], [], []
         @contextmanager
-        def transport(args, cwd):
-            yield sent.append, lambda alive, cancel=None: iter(events)
+        def transport(args, cwd, env=None):
+            yield sent.append, lambda alive, cancel=None, tick=False: iter(events)
         def approve(name, details):
             requests.append((name, details))
             return allow
@@ -193,6 +193,47 @@ class Protocol(unittest.TestCase):
         reply = [m for m in sent if m.get("type") == "control_response"][0]["response"]["response"]
         return reply, sent, updates
 
+    def run_claude(self, events, queued=lambda: False):
+        sent, updates = [], []
+        @contextmanager
+        def transport(a, cwd, env=None):
+            yield sent.append, lambda alive, cancel=None, tick=False: iter(events)
+        chat = store.fresh("/tmp", "claude")
+        bridge.append_turn(chat, {"role":"user","text":"hi"})
+        with patch.object(providers, "transport", transport):
+            providers.claude(chat, lambda k, v: updates.append((k, v)), lambda: True, None, queued)
+        return sent, updates
+
+    def test_claude_waits_for_background_agents_before_finishing(self):
+        agent = {"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":True}
+        events = [agent, {"type":"result","result":"waiting"},
+                  {"type":"system","subtype":"task_notification","task_id":"a1","status":"completed"},
+                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}},
+                  {"type":"result","result":"all done"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, updates = self.run_claude(events)
+        self.assertIn(("status", "Waiting for 1 background agent\u2026"), updates)
+        self.assertIn(("delta", "done"), updates)
+        self.assertGreater(updates.index(("final_text", "all done")), updates.index(("delta", "done")))
+        self.assertEqual(len(sent), 2)  # the prompt, then one context request, only after the agent reported back
+
+    def test_claude_session_state_idle_ends_the_turn(self):
+        events = [{"type":"system","subtype":"session_state_changed","state":"running"},
+                  {"type":"result","result":"one"},
+                  {"type":"system","subtype":"session_state_changed","state":"running"},
+                  {"type":"result","result":"two"},
+                  {"type":"system","subtype":"session_state_changed","state":"idle"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, updates = self.run_claude(events)
+        self.assertEqual(len(sent), 2)
+        self.assertIn(("final_text", "two"), updates)
+
+    def test_queued_message_ends_the_wait_for_background_agents(self):
+        events = [{"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":True},
+                  {"type":"result","result":"waiting"}, None]
+        sent, updates = self.run_claude(events, queued=lambda: True)
+        self.assertEqual(len(sent), 1)
+
     def test_plan_maps_to_each_agent(self):
         self.assertEqual(providers.CLAUDE_MODES["plan"], "plan")
         self.assertEqual(providers.CODEX_MODES["plan"], ("read-only", "on-request"))
@@ -201,9 +242,9 @@ class Protocol(unittest.TestCase):
         events = [{"type":"result","result":"ok"}, {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
         args = []
         @contextmanager
-        def transport(a, cwd):
+        def transport(a, cwd, env=None):
             args.append(a)
-            yield (lambda m: None), lambda alive, cancel=None: iter(events)
+            yield (lambda m: None), lambda alive, cancel=None, tick=False: iter(events)
         chat = store.fresh("/tmp", "claude")
         chat["options"] = {"permission":"plan"}
         bridge.append_turn(chat, {"role":"user","text":"hi"})
