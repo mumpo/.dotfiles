@@ -151,7 +151,9 @@ export default class Chat extends View {
     this.modelSearch.on("change", (_, cx) => cx.notify());
     // Clarifying-question cards: picked labels per question index, and an "Other" field per question.
     this.picked = {};
-    this.others = {};
+    this.step = 0;
+    // InputState can't be created during render, so keep a pool (AskUserQuestion allows at most 4 questions).
+    this.others = Array.from({length: 4}, () => InputState.new({placeholder: "Other…"}));
     // /resume modal: this.sessions is null while closed.
     this.sessions = null;
     this.sessionSearch = InputState.new({placeholder: "Search sessions"});
@@ -506,7 +508,7 @@ export default class Chat extends View {
     cx.notify();
   }
   otherInput(i) {
-    return this.others[i] ??= InputState.new({placeholder: "Other…"});
+    return this.others[i];
   }
   // Selected labels for a question, with the "Other" text counted as an answer.
   answerOf(q, i) {
@@ -894,7 +896,7 @@ export default class Chat extends View {
     if (c?.approval && !("allow" in c.approval)) {
       const a = c.approval, d = a.details || {};
       if (this.approvalToken !== a.token) { this.approvalToken = a.token; this.denyNote.set_value(""); if (a.name !== "AskUserQuestion") this.denyNote.focus(); }
-      if (this.cardToken !== a.token) { this.cardToken = a.token; this.picked = {}; this.others = {}; }
+      if (this.cardToken !== a.token) { this.cardToken = a.token; this.picked = {}; this.step = 0; for (const o of this.others) o.set_value(""); }
       const title = !a.name.includes("/") && a.name !== "applyPatchApproval" && a.name !== "execCommandApproval" ? a.name
         : /fileChange|applyPatch/.test(a.name) ? "file changes" : /permissions/.test(a.name) ? "extra permissions" : "command";
       const command = Array.isArray(d.command) ? d.command.join(" ") : (d.command ?? d.file_path ?? d.path ?? d.url ?? d.pattern);
@@ -924,8 +926,13 @@ export default class Chat extends View {
       } else if (a.name === "AskUserQuestion") {
         const questions = d.questions || [];
         const ready = questions.every((q, i) => this.answerOf(q, i).length);
+        // Questions are answered one at a time; Back/Next move between them.
+        const step = Math.min(this.step, Math.max(questions.length - 1, 0));
+        const last = step >= questions.length - 1;
+        const stepDone = questions[step] ? this.answerOf(questions[step], step).length > 0 : true;
         const body = v_flex().p(14).gap(16);
         questions.forEach((q, i) => {
+          if (i !== step) return;
           const picked = this.picked[i] || [];
           const options = v_flex().gap(6);
           for (const o of q.options || []) {
@@ -953,13 +960,24 @@ export default class Chat extends View {
         approvalBox = card()
           .child(div().id("ask-body").max_h(420).overflow_y_scrollbar().child(body))
           .child(div().h(1).bg(t.border))
-          .child(h_flex().px(14).py(8).gap(6).items_center().justify_end()
+          .child(h_flex().px(14).py(8).gap(6).items_center()
             .child(div().id("ask-skip").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
               .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false)).child("Skip"))
-            .child(h_flex().id("ask-send").px(12).py(6).rounded(8).border(2).border_color(ready ? t.foreground : t.border)
-              .text_size(13).text_color(ready ? t.foreground : t.dim)
-              .when(ready, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => this.sendAnswers(questions, cx)))
-              .child("Send answers")));
+            .child(div().flex_1())
+            .when(questions.length > 1, el => el
+              .child(div().id("ask-prev").px(10).py(6).text_size(13).text_color(step > 0 ? t.muted : t.dim)
+                .when(step > 0, e => e.cursor_pointer().hover(s => s.text_color(t.foreground)).on_click((_, cx) => { this.step = step - 1; cx.notify(); }))
+                .child("← Back"))
+              .child(div().text_size(12).text_color(t.dim).child((step + 1) + " / " + questions.length)))
+            .child(last
+              ? h_flex().id("ask-send").px(12).py(6).rounded(8).border(2).border_color(ready ? t.foreground : t.border)
+                .text_size(13).text_color(ready ? t.foreground : t.dim)
+                .when(ready, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => this.sendAnswers(questions, cx)))
+                .child("Send answers")
+              : h_flex().id("ask-next").px(12).py(6).rounded(8).border(2).border_color(stepDone ? t.foreground : t.border)
+                .text_size(13).text_color(stepDone ? t.foreground : t.dim)
+                .when(stepDone, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => { this.step = step + 1; cx.notify(); }))
+                .child("Next →")));
       } else approvalBox = v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden()
         .child(v_flex().p(14).gap(10)
           .child(h_flex().justify_between().items_center()
