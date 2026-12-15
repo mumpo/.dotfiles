@@ -61,7 +61,7 @@
     "ctrl-9": "space.select:9",
     "cmd-o": "mod.open:project-picker",
     "cmd-shift-o": "mod.open:project-clone",
-    "cmd-x": "pane.close",
+    "cmd-x": "pane-nav.close",
     "cmd-shift-x": "mod.open:space-close",
     "cmd-shift-g": "mod.open:gitview-sidebar",
     "cmd-g": "mod.open:gitview-tab",
@@ -74,6 +74,10 @@
     "ctrl-k": "pane-nav.up",
     "ctrl-l": "pane-nav.right",
     "cmd-shift-r": "pane-nav.show-pr"
+  },
+  "mod:chat": {
+    "cmd-x": "pane-nav.close",
+    "cmd-t": "pane-nav.new-tab"
   },
   "terminal": {
     "cmd-f": "terminal.search",

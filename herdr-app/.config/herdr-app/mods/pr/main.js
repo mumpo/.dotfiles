@@ -1,6 +1,6 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, Popover } from "gpui-base";
-import { exec, spaces, panes, focused, theme, checking, appHome } from "herdr";
+import { exec, spaces, panes, focused, theme, checking, appHome, shared } from "herdr";
 import * as fs from "fs/promises";
 
 const ICON = "mods/pr";
@@ -24,7 +24,9 @@ function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
   const on = f?.pane === null ? (f.terminal?.includes("/") ? f.terminal.split("/")[0] : null) : space?.machine ?? null;
-  return { cwd: pane?.cwd || f?.cwd || space?.folder, on };
+  // A mod pane has no folder of its own; a chat publishes its live one (it moves into worktrees).
+  const chat = pane && !pane.terminal ? shared("chat.cwd")?.[pane.tab] : null;
+  return { cwd: chat || pane?.cwd || f?.cwd || space?.folder, on };
 }
 
 const locKey = () => JSON.stringify(location());

@@ -1,5 +1,5 @@
 import { View, div } from "gpui-kit";
-import { checking, closeOverlay, focused, home, notify, props, run, spaces } from "herdr";
+import { checking, closeOverlay, focused, home, notify, panes, props, run, shared, spaces } from "herdr";
 
 async function waitFor(cx, lookup) {
   for (let i = 0; i < 160; i++) {
@@ -15,7 +15,10 @@ export default class ChatSpace extends View {
     if (checking()) return;
     const {overlay, folder} = props();
     const current = spaces().find(s => s.active);
-    const cwd = folder || focused()?.cwd || current?.folder || home();
+    const f = focused();
+    const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
+    const chatCwd = pane && !pane.terminal ? shared("chat.cwd")?.[pane.tab] : null;
+    const cwd = folder || chatCwd || f?.cwd || current?.folder || home();
     cx.spawn(async cx => {
       try {
         if (!folder && current?.machine) {

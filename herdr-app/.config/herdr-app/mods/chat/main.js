@@ -206,7 +206,12 @@ export default class Chat extends View {
     if (p.overlay) {
       const current = spaces().find(s => s.active);
       if (current?.machine) notify({title:"Chat is available in local spaces."});
-      else if (current) newTab(current.id, focused()?.cwd || current.folder || home());
+      else if (current) {
+        // From a chat pane, start where that chat is now (the host keeps its launch folder).
+        const pane = panes().find(x => x.pane === focused()?.pane);
+        const chatCwd = pane && !pane.terminal ? shared("chat.cwd")?.[pane.tab] : null;
+        newTab(current.id, chatCwd || focused()?.cwd || current.folder || home());
+      }
       else run("mod.open", {name:"chat-space"});
       closeOverlay(p.overlay);
       return;

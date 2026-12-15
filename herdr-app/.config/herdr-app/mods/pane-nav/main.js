@@ -4,7 +4,7 @@
 // (`pane-nav.left`, ...) reach it without opening an overlay.
 
 import { View, div } from "gpui-kit";
-import { exec, focused, nextCommand, run, spaces } from "herdr";
+import { exec, focused, nextCommand, panes, run, shared, spaces } from "herdr";
 
 const KEYS = { left: "ctrl+h", down: "ctrl+j", up: "ctrl+k", right: "ctrl+l" };
 const VIM = /^g?(view|l?n?vim?x?)(diff)?$/;
@@ -43,6 +43,16 @@ export default class PaneNav extends View {
         if (KEYS[c]) go(c);
         else if (c === "sidebar-up") stepSidebar(-1);
         else if (c === "sidebar-down") stepSidebar(1);
+        else if (c === "close") {
+          const p = panes().find(x => x.pane === focused()?.pane);
+          run(p?.mod === "chat" ? "tab.close" : "pane.close");
+        }
+        // The host's tab.new takes a chat pane's launch folder; start where the chat is now.
+        else if (c === "new-tab") {
+          const p = panes().find(x => x.pane === focused()?.pane);
+          const cwd = p && !p.terminal ? shared("chat.cwd")?.[p.tab] : null;
+          run("tab.new", cwd ? { folder: cwd } : {});
+        }
         else if (c === "show-pr") {
           run("layout.show", { id: "panel" });
           run("layout.select", { stack: "panel-body", child: "pr" });
