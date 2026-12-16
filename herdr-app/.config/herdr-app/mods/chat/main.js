@@ -395,7 +395,10 @@ export default class Chat extends View {
     this.files = []; this.images = []; this.matches = []; this.edit = null;
     this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null;
     this.input.set_value("");
-    if (chat.title !== "Chat" && this.currentTitle() === "Chat") this.rename(chat.title);
+    // A new copy (a restart, a reload) hasn't seen the tab's name yet: unless the tab was renamed by hand, put the
+    // chat's title on it; otherwise take its name as seen. Comparing against nothing would pass for a hand rename.
+    if (chat.title !== "Chat" && (!chat.manualTitle || this.currentTitle() === "Chat")) this.rename(chat.title);
+    else this.observedTitle = this.currentTitle();
   }
   // Text other mods hand this chat (the review tab's comments) through shared "chat.inbox",
   // keyed by tab id, or "slot:<slot>" for a chat they just opened: appended to the draft.
