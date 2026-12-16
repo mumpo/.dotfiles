@@ -2089,11 +2089,8 @@ export default class Review extends View {
         if (cursor == null || cursor < from || (cursor >= to && !last)) return line;
         // Laid over the text, not cut into it: the line keeps its layout.
         if (this.mode === "insert") return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(2).h(ROW - 2).bg(this.caret));
-        // Over a tab the block is as wide as the tab, as in vim.
-        const idx = ed.rawIndex(row.text, cursor), tab = row.text[idx] === "\t";
-        const at = tab ? ed.displayCol(row.text, idx) : cursor, cells = tab ? TAB - (at % TAB) : 1;
-        const under = tab ? "" : sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
-        return line.relative().child(div().absolute().top(1).left((at - from) * CELL).w(cells * CELL).h(ROW - 2).flex().items_center()
+        const under = sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
+        return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(CELL).h(ROW - 2).flex().items_center()
           .rounded(2).bg(this.caret).text_color(this.caretText).child(under.replace(/ /g, " ")));
       }));
   }
