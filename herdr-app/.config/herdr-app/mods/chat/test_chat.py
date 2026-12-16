@@ -134,6 +134,11 @@ class Sessions(unittest.TestCase):
         self.assertIs(done["approval"]["allow"], True)
 
 
+def untitled(sent):
+    """What was sent besides the title request, which every untitled Claude chat makes."""
+    return [m for m in sent if m.get("request_id") != "title"]
+
+
 class Protocol(unittest.TestCase):
     def simulate(self, agent, events, allow, options=None, model_list=None):
         sent, updates, requests = [], [], []
@@ -165,6 +170,38 @@ class Protocol(unittest.TestCase):
         self.assertIn(("context", dict(used=100, max=1000, categories=[dict(name="Messages", tokens=100, kind="used")])), updates)
         self.assertIn(("delta","hello"), updates)
         self.assertIn(("native","c"),updates)
+
+    def test_claude_titles_the_session_and_waits_for_it(self):
+        events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}},
+                  {"type":"result","result":"ok"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}},
+                  {"type":"control_response","response":{"subtype":"success","request_id":"title","response":{"title":"T"}}},
+                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"before"}}},
+                  {"type":"control_response","response":{"subtype":"success","request_id":"rename"}},
+                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}}]
+        sent, updates = self.simulate("claude", events, False)
+        title = [m for m in sent if m.get("request_id") == "title"][0]["request"]
+        self.assertEqual((title["subtype"], title["description"]), ("generate_session_title", "User: hello"))
+        rename = [m for m in sent if m.get("request_id") == "rename"][0]["request"]
+        self.assertEqual((rename["subtype"], rename["title"]), ("rename_session", "T"))
+        self.assertIn(("delta","before"), updates)
+        self.assertNotIn(("delta","late"), updates)
+
+    def test_title_is_refreshed_every_few_turns(self):
+        def due(turns):
+            chat = store.fresh("/tmp", "claude")
+            chat["native"] = "s"
+            for n in range(turns):
+                bridge.append_turn(chat, {"role":"user","text":"ask %d" % n})
+            sent = []
+            @contextmanager
+            def transport(args, cwd, env=None):
+                yield sent.append, lambda alive, cancel=None, tick=False: iter([])
+            with patch.object(providers, "transport", transport), patch.object(providers, "claude_title", lambda s: "Old"):
+                providers.claude(chat, lambda k, v: None, lambda: True, None)
+            return [m["request"]["description"] for m in sent if m.get("request_id") == "title"]
+        self.assertEqual([bool(due(n)) for n in range(1, 10)], [True, False, False, False, True, False, False, False, True])
+        self.assertEqual(due(5)[0].splitlines(), ["User: ask %d" % n for n in range(5)])
 
     def worktree_folder(self):
         folder = tempfile.TemporaryDirectory()
@@ -217,7 +254,7 @@ class Protocol(unittest.TestCase):
                   {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
         sent, updates = self.simulate("claude", events, answer, options)
         reply = [m for m in sent if m.get("type") == "control_response"][0]["response"]["response"]
-        return reply, sent, updates
+        return reply, untitled(sent), updates
 
     def run_claude(self, events, queued=lambda: False):
         sent, updates = [], []
@@ -228,7 +265,7 @@ class Protocol(unittest.TestCase):
         bridge.append_turn(chat, {"role":"user","text":"hi"})
         with patch.object(providers, "transport", transport):
             providers.claude(chat, lambda k, v: updates.append((k, v)), lambda: True, None, queued)
-        return sent, updates
+        return untitled(sent), updates
 
     def test_claude_waits_for_background_agents_before_finishing(self):
         agent = {"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":True}

@@ -14,7 +14,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from history import models, native_commands
+from history import claude_title, models, native_commands
 
 
 @contextmanager
@@ -370,6 +370,17 @@ def agent_info(event):
     return info
 
 
+TITLE_EVERY = 4
+
+
+def title_brief(chat):
+    """What a chat's title is made from: the user's first message, which usually frames the work, and the latest
+    ones, which say where it went. Each is cut short: the title only needs the gist."""
+    asks = [" ".join(m["text"].split())[:300] for m in chat["messages"] if m.get("role") == "user" and m.get("text")]
+    asks = asks[:1] + asks[1:][-2 * TITLE_EVERY:]
+    return "\n".join("User: " + ask for ask in asks)
+
+
 def claude(chat, update, alive, ask, queued=lambda: False):
     opts = chat["options"]
     args = ["claude", "-p", "--verbose", "--input-format","stream-json","--output-format","stream-json",
@@ -392,6 +403,17 @@ def claude(chat, update, alive, ask, queued=lambda: False):
     with transport(args, chat["cwd"], {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"}) as (send, incoming):
         send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
               "session_id":chat["native"] or ""})
+        # Print mode never titles the session on its own: ask for a title from what the user said so far, on the
+        # first turn and every few after it, then set it with rename_session. That writes it to the transcript,
+        # where the bridge picks it up like a /rename.
+        turns = sum(1 for m in chat["messages"] if m.get("role") == "user")
+        titling = not chat.get("manualTitle") and (
+            (turns - 1) % TITLE_EVERY == 0 or not (chat["native"] and claude_title(chat["native"])))
+        if titling:
+            send({"type":"control_request", "request_id":"title",
+                  "request":{"subtype":"generate_session_title", "description":title_brief(chat)}})
+        # Set once the turn is over and only the title is awaited: when to stop waiting for it.
+        measured = None
         # `result` ends a model turn, not the work: background agents keep running and report back as a follow-up
         # turn on this same process. Killing it on the first `result` would stop them, so wait for them here.
         background = set()
@@ -405,6 +427,8 @@ def claude(chat, update, alive, ask, queued=lambda: False):
             if event is None:
                 # Quiet: a message the user queued while we wait for background agents ends the wait.
                 if resulted and queued():
+                    return
+                if measured and time.monotonic() > measured:
                     return
                 continue
             kind = event["type"]
@@ -518,7 +542,21 @@ def claude(chat, update, alive, ask, queued=lambda: False):
                     usage = reply["response"]
                     update("context", dict(used=usage["totalTokens"], max=usage["maxTokens"],
                                            categories=[dict(name=c["name"], tokens=c["tokens"], kind=c["kind"]) for c in usage["categories"]]))
-                return
+                # The title is written once the CLI has it: don't end the process before that.
+                if not titling:
+                    return
+                measured = time.monotonic() + 10
+            elif kind == "control_response" and event["response"].get("request_id") in ("title", "rename"):
+                reply = event["response"]
+                title = reply["request_id"] == "title" and reply.get("subtype") == "success" \
+                    and (reply.get("response") or {}).get("title")
+                if title:
+                    send({"type":"control_request", "request_id":"rename",
+                          "request":{"subtype":"rename_session", "title":title, "source":"host"}})
+                else:
+                    titling = False
+                    if measured:
+                        return
             # Over once the CLI says idle (it knows about its background agents); without that signal, once none are left.
             if resulted and (idle if states else not background):
                 # The context meter comes from the same process; wait for its answer, then finish.
