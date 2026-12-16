@@ -33,9 +33,6 @@ source tmux/.tmux/scripts/install_tmux_sess.sh
 command -v hc >/dev/null 2>&1 || curl -fsSL https://releases.herdr.dev/core/install.sh | sh
 [ -d /Applications/Herdr.app ] || curl -fsSL https://releases.herdr.dev/app/install.sh | sh
 
-# Install herdr plugins
-sh herdr/.config/herdr/scripts/install-plugins.sh
-
 # Install herdr-gitview mods (git review panel; needs the Herdr app open)
 [ -d herdr-app/.config/herdr-app/mods/gitview ] || curl -fsSL https://raw.githubusercontent.com/ChmaraX/herdr-gitview/main/install.sh | sh -s -- --app
 

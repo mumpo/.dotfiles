@@ -59,8 +59,6 @@ brew "hashicorp/tap/terraform-ls"
 brew "rtk"
 # EXIF metadata image editor
 brew "exiftool"
-# Terminal multiplexer with support for agents
-brew "herdr"
 
 ## Yazi dependencies
 # File manager
@@ -81,7 +79,6 @@ cask "font-inter"
 cask "font-fira-sans"
 cask "ghostty"
 cask "gimp"
-cask "kitty"
 cask "spotify"
 cask "whatsapp"
 cask "calibre"
