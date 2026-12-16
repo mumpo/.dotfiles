@@ -292,7 +292,7 @@ export default class Chat extends View {
       // timestamp appearing): keep following the tail for a few more ticks.
       if (this.tail > 0 && this.follow) { this.tail--; this.stick = true; cx.notify(); }
       // Scrolling back to the bottom resumes following.
-      if (!this.follow && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
+      if (!this.follow && !this.glideTask && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
       if (!this.chat || this.busy || this.polling) return;
       const title = this.currentTitle();
@@ -363,6 +363,24 @@ export default class Chat extends View {
   }
   atBottom(slack) { return this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - slack; }
   followTail() { this.follow = true; this.unread = false; this.stick = true; this.tail = 2; }
+  // Ctrl+D / Ctrl+U: glide half a page down (1) or up (-1), ease-out over ~140 ms.
+  halfPage(dir, cx) {
+    const view = this.scroll.viewport_size().height, max = Math.max(0, this.scroll.content_size().height - view);
+    const from = this.scroll.offset().y;
+    const target = Math.max(0, Math.min(max, (this.glide?.target ?? from) + dir * Math.floor(view / 2)));
+    this.glideTask?.cancel();
+    if (dir < 0 && this.follow) { this.follow = false; this.tail = 0; this.stick = false; this.seen = this.chat?.rev; }
+    if (Math.abs(target - from) < 1) { this.glide = null; return; }
+    const t0 = Date.now();
+    this.glide = {target, y: from, dir};
+    this.glideTask = cx.timer.every(16, cx => {
+      const p = Math.min(1, (Date.now() - t0) / 140);
+      this.glide.y = from + (target - from) * (1 - (1 - p) ** 3);
+      if (p >= 1) { this.glideTask.cancel(); this.glideTask = null; }
+      cx.notify();
+    });
+  }
+  stopGlide() { this.glideTask?.cancel(); this.glideTask = null; this.glide = null; }
   rename(name) { if (this.tab) { this.observedTitle = name; run("tab.rename", {id:this.tab, name}); } }
   restore(chat) {
     this.chat = chat; this.stick = true; this.follow = true; this.unread = false;
@@ -639,6 +657,12 @@ export default class Chat extends View {
     if (this.drawer && event.key === "escape" && this.menu !== "agent-switcher") {
       this.closeDrawer(cx);
       cx.stop_propagation();
+      return;
+    }
+    if (!this.drawer && !this.sessions && (event.keystroke === "ctrl-d" || event.keystroke === "ctrl-u")) {
+      this.halfPage(event.keystroke === "ctrl-d" ? 1 : -1, cx);
+      cx.stop_propagation();
+      cx.notify();
       return;
     }
     if (this.sessions) {
@@ -1148,6 +1172,7 @@ export default class Chat extends View {
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
       .track_scroll(this.scroll).px(24).py(12).gap(8)
       .on_scroll_wheel((e, cx) => {
+        this.stopGlide();
         // Wheel up (content moves down) leaves following; getting back to the bottom is caught on the tick.
         if (e.delta.y > 0 && this.follow) {
           this.follow = false; this.tail = 0; this.stick = false;
@@ -1160,6 +1185,14 @@ export default class Chat extends View {
     // Request the scroll while rendering so it targets the children just built,
     // not the previous frame's.
     if (this.stick) { this.stick = false; this.settled = true; this.scroll.scroll_to_item((c?.messages || []).length); }
+    // ScrollHandle can't be set to an offset, so a glide reveals a 1px probe placed where
+    // the viewport's leading edge should be: its top edge going up, its bottom edge going down.
+    else if (this.glide) {
+      const g = this.glide, at = g.dir < 0 ? g.y : g.y + this.scroll.viewport_size().height - 1;
+      transcript.child(div().id("chat-scroll-probe").absolute().left(0).top(Math.max(0, at)).w(1).h(1));
+      this.scroll.scroll_to_item((c?.messages || []).length + 1);
+      if (!this.glideTask) this.glide = null;
+    }
     if (this.hidden) transcript.opacity(0);
     root.child(div().relative().flex_1().min_h(0).child(transcript)
       .when(!this.follow && this.unread, el => el.child(div().absolute().bottom(12).left(0).right(0).flex().justify_center()
