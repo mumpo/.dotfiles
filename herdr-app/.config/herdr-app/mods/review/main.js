@@ -9,6 +9,10 @@
 // opens a new Review tab on the focused place's repo), and drawn with
 // the Scroller so rows keep ordinary click handlers.
 //
+// A file tree on the left, as on GitHub (tree.js; the bar's first button
+// hides it, kept in shared "review.tree"): a click on a file goes to it and
+// puts the cursor on its first change.
+//
 // Keys, vim-style, on a cursor (cursor.js) that a click on code also places
 // (shift-click extends a Visual selection): h/j/k/l move (j/k cross into the
 // next/previous file and stop on folds as a whole), ctrl-d/ctrl-u scroll
@@ -20,7 +24,7 @@
 // goes to the next one, n / N move between them, Esc in the field clears it.
 
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, Popover, Input, InputState, Textarea, TextareaState } from "gpui-base";
+import { h_flex, v_flex, Popover, Input, InputState, ScrollHandle, Textarea, TextareaState } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, panes, props, readTextFile, run, setShared, settings, shared, spaces, theme, watchFolder, writeTextFile } from "herdr";
 import { Scroller } from "./scroller.js";
 import { githubColor, githubTheme } from "./github-theme.js";
@@ -31,6 +35,7 @@ import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, st
 import * as ed from "./edit.js";
 import { formatComments, where } from "./format.js";
 import { compile, markSpans, matchItems, nextMatch } from "./search.js";
+import { fileTree, treeRows } from "./tree.js";
 
 const ICON = "mods/review";
 const UI = "Inter Variable";
@@ -41,6 +46,9 @@ const HUNK = 30;
 const GAP = 14;
 const END = 6;
 const COMPOSER = 176;
+// The file tree's width and row height.
+const TREE = 280;
+const TREE_ROW = 28;
 const MARK = 18;
 const CODE = 12;
 const CELL = 7.2;
@@ -173,6 +181,8 @@ export default class Review extends View {
     this.nav = [];
     this.items = [];
     this.sig = null;
+    this.treeScroll = ScrollHandle.new();
+    this.treeFolded = new Set(); // folders folded in the file tree
     this.refFilter = InputState.new({ placeholder: "Filter branches and commits, or type a revision" });
     this.refFilter.on("change", (_e, cx) => cx.notify());
     this.refFilter.on("submit", (_e, cx) => this.pickFirst(cx));
@@ -1355,6 +1365,33 @@ export default class Review extends View {
     s.glide(bottom - top > height ? bottom - height : top, cx);
   }
 
+  // ---- file tree ------------------------------------------------------------
+
+  treeShown() {
+    return shared("review.tree") ?? true;
+  }
+
+  toggleTree(cx) {
+    setShared("review.tree", !this.treeShown());
+    cx.notify();
+  }
+
+  // A file picked in the tree: its header at the top and the cursor on its
+  // first change, the page showing more files first when it's past them.
+  goToFile(path, cx) {
+    const k = this.files.findIndex((f) => f.path === path);
+    if (k < 0) return;
+    if (k >= this.limit) {
+      this.limit = Math.ceil((k + 1) / PAGE) * PAGE;
+      this.build();
+      this.totals();
+    }
+    this.leaveModes(cx);
+    this.jumpFile(this.nav.findIndex((x) => x.path === path), cx);
+    this.handle.focus();
+    cx.notify();
+  }
+
   unfold(at, f, cx) {
     const { stop } = at;
     if (stop.fold != null) this.expand(f, stop.fold, cx);
@@ -1701,7 +1738,8 @@ export default class Review extends View {
     else if (!this.files.length) body = this.message(t, this.head === null ? "No changes against the base, in commits or in the working tree." : "These two revisions have no differences.");
     else {
       const view = this.scroll.view(t, (i) => this.item(this.items[i], t));
-      body = div().relative().flex_1().min_h(0).w_full().flex().flex_col().child(view).child(this.sticky(t));
+      const diff = div().relative().flex_1().h_full().min_h(0).min_w(0).flex().flex_col().child(view).child(this.sticky(t));
+      body = h_flex().flex_1().min_h(0).w_full().when(this.treeShown(), (el) => el.child(this.treePanel(t))).child(diff);
     }
 
     return v_flex().id("review").size_full()
@@ -1733,6 +1771,51 @@ export default class Review extends View {
       .when(Boolean(this.error && this.cmp), (el) => el.child(div().px(PAD).py(6).text_size(12).text_color(t.blocked).bg(alpha(t.blocked, "14")).child(this.error)))
       .child(div().relative().flex_1().min_h(0).w_full().flex().flex_col().child(body)
         .when(this.keysOpen, (el) => el.child(div().absolute().top(4).right(PAD).child(this.keysList(t)))));
+  }
+
+  // GitHub's file tree beside the diff: a click on a file goes to it, a
+  // click on a folder folds it; the cursor's file is marked and kept in view.
+  treePanel(t) {
+    const key = this.files.map((f) => f.path).join("\0");
+    if (key !== this.treeKey) { this.treeKey = key; this.tree = fileTree(this.files); }
+    const live = new Map(this.files.map((f) => [f.path, f]));
+    const viewed = this.viewedMap();
+    const at = this.here();
+    const cur = at ? this.nav[at.fileIdx]?.path ?? null : null;
+    const rows = treeRows(this.tree, this.treeFolded);
+    if (cur !== this.treeCur) {
+      this.treeCur = cur;
+      const k = rows.findIndex((r) => r.path === cur);
+      if (k >= 0) this.treeScroll.scroll_to_item(k);
+    }
+    const marks = { A: ["diff-added", t.ansi2], D: ["diff-removed", t.ansi1], R: ["diff-renamed", t.muted] };
+    const row = (r) => {
+      const base = h_flex().id(`rv-t-${r.path}`).h(TREE_ROW).flex_none().mx(8).pr(8).gap(6).items_center().rounded(6).cursor_pointer();
+      if (r.kind === "dir") {
+        return base.pl(8 + r.depth * 16).text_color(t.muted).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => {
+            cx.stop_propagation();
+            if (!this.treeFolded.delete(r.path)) this.treeFolded.add(r.path);
+            cx.notify();
+          })
+          .child(svg(`${ICON}/${r.open ? "chevron-down" : "chevron-right"}.svg`).size(12).flex_none())
+          .child(svg(`${ICON}/${r.open ? "folder-open" : "folder"}.svg`).size(14).flex_none())
+          .child(div().min_w(0).truncate().text_color(t.foreground).child(r.name));
+      }
+      const f = live.get(r.path);
+      const on = r.path === cur;
+      const [icon, color] = marks[f?.status] ?? ["diff-modified", t.ansi3];
+      return base.relative().pl(26 + r.depth * 16).text_color(t.muted)
+        .when(on, (el) => el.bg(t.selected).child(div().absolute().left(0).top(6).w(3).h(TREE_ROW - 12).rounded(2).bg(t.accent)))
+        .hover((s) => s.bg(on ? t.selected : t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.goToFile(r.path, cx); })
+        .child(svg(`${ICON}/file.svg`).size(14).flex_none())
+        .child(div().min_w(0).truncate().text_color(f && this.isViewed(f, viewed) ? t.muted : t.foreground).child(r.name))
+        .child(div().flex_1())
+        .child(svg(`${ICON}/${icon}.svg`).size(14).flex_none().text_color(color));
+    };
+    return v_flex().id("rv-tree").w(TREE).flex_none().h_full().py(8).border_r(1).border_color(t.border)
+      .overflow_y_scrollbar().track_scroll(this.treeScroll).children(rows.map(row));
   }
 
   message(t, text, error = false) {
@@ -1831,6 +1914,7 @@ export default class Review extends View {
     const wide = w >= 1500, narrow = w < 1100;
     this.narrow = narrow;
     return h_flex().h(40).flex_none().px(narrow ? 10 : PAD).gap(narrow ? 4 : 8).items_center().border_b(1).border_color(t.border).bg(t.chrome).overflow_hidden()
+      .when(files.length > 0, (el) => el.child(this.treeButton(t)))
       .child(this.refPicker(t, "base"))
       .child(this.iconButton(t, "rv-swap", "swap", this.head === null ? "Pick a branch or commit to compare to swap" : "Swap base and compare", (cx) => this.swap(cx), { disabled: this.head === null }))
       .child(this.refPicker(t, "head"))
@@ -1863,6 +1947,7 @@ export default class Review extends View {
   refBar(t) {
     this.narrow = (this.width ?? 1200) < 900;
     return h_flex().h(44).flex_none().px(PAD).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome).overflow_hidden()
+      .when(this.files.length > 0, (el) => el.child(this.treeButton(t)))
       .child(this.refPicker(t, "base"))
       .child(this.iconButton(t, "rv-swap", "swap", this.head === null ? "Pick a branch or commit to compare to swap" : "Swap base and compare", (cx) => this.swap(cx), { disabled: this.head === null }))
       .child(this.refPicker(t, "head"))
@@ -1870,6 +1955,11 @@ export default class Review extends View {
       .child(this.searchBox(t))
       .child(this.modePill(t))
       .child(this.sendMenu(t));
+  }
+
+  treeButton(t) {
+    const shown = this.treeShown();
+    return this.iconButton(t, "rv-tree-toggle", "sidebar", shown ? "Hide file tree" : "Show file tree", (cx) => this.toggleTree(cx), { on: shown });
   }
 
   keysList(t) {

@@ -312,3 +312,11 @@ test("edit: colors follow an edit, changed lines plain", async () => {
   assert.deepEqual(realign(hl, ["a", "c"]), [[["a", "#1"]], [["c", "#3"]]]);
   assert.deepEqual(realign(hl, ["a", "B", "c"]), [[["a", "#1"]], [["B", null]], [["c", "#3"]]]);
 });
+
+test("file tree: folders first, single-folder chains joined, folds hide children", async () => {
+  const { fileTree, treeRows } = await import("./tree.js");
+  const files = ["src/app/main.js", "src/app/util/a.js", "README.md", "src/b.js", "docs/guide/x.md"].map((path) => ({ path }));
+  const rows = (folded) => treeRows(fileTree(files), new Set(folded)).map((r) => `${"  ".repeat(r.depth)}${r.name}`);
+  assert.deepEqual(rows([]), ["docs/guide", "  x.md", "src", "  app", "    util", "      a.js", "    main.js", "  b.js", "README.md"]);
+  assert.deepEqual(rows(["src/app"]), ["docs/guide", "  x.md", "src", "  app", "  b.js", "README.md"]);
+});
