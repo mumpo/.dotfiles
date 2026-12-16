@@ -169,6 +169,9 @@ export default class Chat extends View {
     this.names = {};
     this.matches = [];
     this.expanded = {};
+    // Whole tool outputs fetched on demand, by chat:message:tool; and the fetches in flight.
+    this.full = {};
+    this.loading = {};
     this.catalog = {};
     this.composerFocused = false;
     this.agents = ["codex", "claude"];
@@ -307,11 +310,7 @@ export default class Chat extends View {
           if (c.options?.permission !== this.chat.options?.permission) this.options.permission = c.options?.permission;
           this.chat = c;
           if (this.follow) { this.stick = true; this.tail = ended ? 4 : 2; }
-          else {
-            const last = c.messages[c.messages.length - 1];
-            const sig = c.messages.length + ":" + (last ? JSON.stringify(last).length : 0);
-            if (sig !== this.seen) this.unread = true;
-          }
+          else if (c.rev !== this.seen) this.unread = true;
         }
       }).catch(e => { this.error = String(e); }).finally(() => { this.polling = false; cx.notify(); });
     });
@@ -384,10 +383,29 @@ export default class Chat extends View {
   }
   async call(action, payload = {}) {
     const liveTabs = ["sessions","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;
+    // What this view already holds, so the bridge sends only what changed.
+    const held = this.chat, known = held && {id: held.id, rev: held.rev, epoch: held.epoch, have: held.messages.length};
     const result = await exec("python3", ["-B", appHome() + "/mods/chat/bridge.py", action,
-      JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, ...payload})]);
+      JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, known, ...payload})]);
     if (result.code) throw new Error(result.stderr.trim() || action + " failed");
-    return JSON.parse(result.stdout);
+    const out = JSON.parse(result.stdout);
+    if (out?.same) return held;
+    if (out?.tail) {
+      const {tail, start, base, ...rest} = out;
+      return {...rest, messages: held.messages.slice(0, start).concat(tail)};
+    }
+    return out;
+  }
+  // A tool's whole output, when the bridge sent only a preview of it.
+  loadFull(ref, k, cx) {
+    if (this.loading[ref.key]) return;
+    this.loading[ref.key] = true;
+    cx.spawn(async cx => {
+      try { this.full[ref.key] = await this.call("tool", {msg: ref.msg, id: ref.id}); this.expanded["f" + k] = true; }
+      catch (e) { this.error = String(e.message || e); }
+      delete this.loading[ref.key];
+      cx.notify();
+    });
   }
   task(cx, work) {
     if (this.busy) return;
@@ -769,9 +787,9 @@ export default class Chat extends View {
     const detail = (d, k) => {
       const block = (id, body) => div().id(id).w_full().rounded(10).border_1().border_color(t.border)
         .bg(t.surface).px(14).py(10).font_family(mono).text_size(13).overflow_hidden().child(body);
-      const full = this.expanded["f" + k];
+      const full = this.expanded["f" + k] && !d.lazy;
       const lines = d.output.split("\n");
-      const long = lines.length > OUTPUT_LINES;
+      const long = lines.length > OUTPUT_LINES || Boolean(d.lazy);
       const body = v_flex().gap(6).pl(4).pb(6);
       if (d.kind === "edit") {
         const lines = v_flex().gap(0);
@@ -784,8 +802,12 @@ export default class Chat extends View {
         body.child(block("out-" + k, long && !full ? lines.slice(0, OUTPUT_LINES).join("\n") : d.output));
         if (long) body.child(div().id("more-" + k).px(8).py(4).text_size(13).text_color(t.muted).cursor_pointer()
           .hover(s => s.text_color(t.foreground))
-          .on_click((_, cx) => { this.expanded["f" + k] = !full; cx.notify(); })
-          .child(full ? "Show less" : "Show full output"));
+          .on_click((_, cx) => {
+            if (d.lazy) return this.loadFull(d.lazy, k, cx);
+            this.expanded["f" + k] = !full; cx.notify();
+          })
+          .child(full ? "Show less" : d.lazy ? (this.loading[d.lazy.key] ? "Loading…"
+            : "Show full output (" + kilo(d.lazy.size) + " chars)") : "Show full output"));
       } else if (!d.code) body.child(div().text_size(13).text_color(dim).child("No output"));
       return body;
     };
@@ -855,6 +877,13 @@ export default class Chat extends View {
   body(box, m, key, live, msg) {
     const text = m.text || "", end = text.length;
     const groups = [], agentGroups = [];
+    const describe = (id, tool) => {
+      const key = msg != null && tool.more ? this.chat.id + ":" + msg + ":" + id : null;
+      const loaded = key && this.full[key];
+      const d = describeTool(loaded ? {...tool, ...loaded} : tool);
+      if (key && !loaded) d.lazy = {key, msg, id, size: tool.more};
+      return d;
+    };
     for (const [id, tool] of Object.entries(m.tools || {})) {
       const pos = Math.min(tool.pos || 0, end), last = groups.at(-1);
       if (msg != null && isAgentTool(tool)) {
@@ -867,8 +896,8 @@ export default class Chat extends View {
       const plan = acceptedPlan(tool);
       // The approved plan replaces its tool row and ends the group, so it sits where it was approved.
       if (plan) groups.push({pos, items:[], raw:[], plan, closed:true, id});
-      else if (last && last.pos === pos && !last.closed) { last.items.push(describeTool(tool)); last.raw.push(tool); }
-      else groups.push({pos, items:[describeTool(tool)], raw:[tool], id});
+      else if (last && last.pos === pos && !last.closed) { last.items.push(describe(id, tool)); last.raw.push(tool); }
+      else groups.push({pos, items:[describe(id, tool)], raw:[tool], id});
     }
     // A running group rides the end of the streaming text; once every agent in it is done it settles
     // where the reply had got to when the last one finished.
@@ -1099,8 +1128,7 @@ export default class Chat extends View {
         // Wheel up (content moves down) leaves following; getting back to the bottom is caught on the tick.
         if (e.delta.y > 0 && this.follow) {
           this.follow = false; this.tail = 0; this.stick = false;
-          const m = this.chat?.messages || [], last = m[m.length - 1];
-          this.seen = m.length + ":" + (last ? JSON.stringify(last).length : 0);
+          this.seen = this.chat?.rev;
           cx.notify();
         }
       });

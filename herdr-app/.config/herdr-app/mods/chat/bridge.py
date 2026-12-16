@@ -430,6 +430,8 @@ def dispatch(db, action, p):
                     if index < 0 or chat["messages"][index]["role"] != "user":
                         raise ValueError("Select a user message to edit.")
                     chat["messages"] = chat["messages"][:index]
+                    # Earlier messages changed: a client's cached ones are no longer valid.
+                    chat["epoch"] = chat.get("epoch", 0) + 1
                     if chat["native"]:
                         chat.setdefault("previousNative", []).append(chat["native"])
                     chat["native"] = None
@@ -441,6 +443,9 @@ def dispatch(db, action, p):
                                         stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                         start_new_session=True)
                 chat["pid"] = proc.pid
+        elif action == "tool":
+            tool = chat["messages"][p["msg"]]["tools"][p["id"]]
+            return {field: tool.get(field) for field in LAZY_FIELDS}
         elif action == "state":
             if chat["job"] and chat.get("pid"):
                 try:
@@ -458,17 +463,56 @@ def dispatch(db, action, p):
         return None if action == "close" else chat
 
 
+LAZY_FIELDS = ("content", "aggregatedOutput")
+LAZY_OUTPUT = 4000
+PREVIEW_LINES = 14
+
+
+def lighten(message):
+    """Send big tool outputs as a preview; the view fetches the rest with the "tool" action."""
+    for field in ("fileContents", "prefix", "checkpoint"):
+        message.pop(field, None)
+    for tool in (message.get("tools") or {}).values():
+        # A subagent's result is its drawer's Result section: keep it whole.
+        if tool.get("name") in ("Agent", "Task"):
+            continue
+        for field in LAZY_FIELDS:
+            value = tool.get(field)
+            if isinstance(value, list):
+                value = "\n".join(b if isinstance(b, str) else b["text"] if isinstance(b, dict) and isinstance(b.get("text"), str)
+                                  else json.dumps(b) for b in value)
+            if isinstance(value, str) and len(value) > LAZY_OUTPUT:
+                tool[field] = "\n".join(value.split("\n", PREVIEW_LINES)[:PREVIEW_LINES])[:LAZY_OUTPUT]
+                tool["more"] = len(value)
+
+
+def shape(result, known):
+    """The chat for the view: nothing when it holds this rev, else the messages from its last one on."""
+    if not (isinstance(result, dict) and "messages" in result):
+        return result
+    messages = result["messages"]
+    fits = (isinstance(known, dict) and known.get("id") == result["id"] and known.get("epoch", 0) == result.get("epoch", 0)
+            and isinstance(known.get("have"), int) and 0 < known["have"] <= len(messages))
+    if fits and known.get("rev") == result.get("rev"):
+        return {"same": True, "id": result["id"], "rev": result.get("rev")}
+    # Only the last message ever changes in place (the reply in flight); earlier ones are as the view has them.
+    start = known["have"] - 1 if fits else 0
+    for message in messages[start:]:
+        lighten(message)
+    if not fits:
+        return result
+    out = {k: v for k, v in result.items() if k != "messages"}
+    out.update(base=known.get("rev"), start=start, tail=messages[start:])
+    return out
+
+
 if __name__ == "__main__":
     try:
         db = connect()
         if sys.argv[1] == "worker":
             worker(db, sys.argv[2], sys.argv[3])
         else:
-            result = dispatch(db, sys.argv[1], json.loads(sys.argv[2]))
-            if isinstance(result, dict) and "messages" in result:
-                for message in result["messages"]:
-                    for field in ("fileContents", "prefix", "checkpoint"):
-                        message.pop(field, None)
-            print(json.dumps(result))
+            payload = json.loads(sys.argv[2])
+            print(json.dumps(shape(dispatch(db, sys.argv[1], payload), payload.get("known"))))
     except Exception as exc:
         sys.exit(str(exc))

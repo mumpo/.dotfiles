@@ -29,15 +29,18 @@ def fresh(cwd, agent):
 
 
 def save(db, chat):
+    # The save time is the chat's rev: clients send the one they hold and get back only what changed.
+    chat["rev"] = time.time()
     db.execute("INSERT OR REPLACE INTO chats VALUES(?,?,?,?)",
-               (chat["id"], chat["cwd"], json.dumps(chat), time.time()))
+               (chat["id"], chat["cwd"], json.dumps(chat), chat["rev"]))
 
 
 def read(db, key):
-    row = db.execute("SELECT data FROM chats WHERE id=?", (key,)).fetchone()
+    row = db.execute("SELECT data, updated FROM chats WHERE id=?", (key,)).fetchone()
     if not row:
         raise ValueError("Conversation no longer exists.")
-    return json.loads(row[0])
+    # From the column, not the data: a worker started before an upgrade still writes it.
+    return {**json.loads(row[0]), "rev": row[1]}
 
 
 @contextmanager
