@@ -276,7 +276,10 @@ export default class Chat extends View {
     // instead of render: switching back to this tab then focuses the textarea on the rising edge.
     cx.timer.every(100, cx => {
       const tabFocused = this.tab != null && focused()?.tab === this.tab;
-      if (tabFocused && !this.tabFocused) this.input.focus();
+      if (tabFocused && !this.tabFocused) {
+        this.input.focus();
+        if (this.follow) { this.stick = true; cx.notify(); }
+      }
       this.tabFocused = tabFocused;
       // Render's focus call can precede the note field's mount: focus it again once it exists.
       const a = this.chat?.approval;
