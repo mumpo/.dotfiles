@@ -1,5 +1,5 @@
 import { View, div, svg, image } from "gpui-kit";
-import { h_flex, ScrollHandle } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, Popover } from "gpui-base";
 import { spaces, panes, run, openOverlay, theme, window, shared, layout, settings, nextCommand } from "herdr";
 
 function find(node, id) {
@@ -34,12 +34,23 @@ const chatProgram = (tab, ps) => {
   return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : `icons/${agent}.svg`, tint: false } : null;
 };
 
+// A review tab shows the review icon.
+const reviewProgram = (tab, ps) => ps.some(p => p.tab === tab && p.mod === "review") ? { icon: "mods/tabs-nums/review.svg", tint: true } : null;
+
+// The "+" menu: what a new tab holds.
+const NEW_TABS = [
+  ["terminal", "Terminal", "mods/tabs-nums/terminal.svg", () => run("tab.new")],
+  ["chat", "Chat", "mods/tabs-nums/robot.svg", () => run("mod.open", { name: "chat" })],
+  ["review", "Review", "mods/tabs-nums/review.svg", () => run("mod.open", { name: "review" })],
+];
+
 // A chat tab has no terminal, so the host never gives it a status: the chat publishes its own.
 const tabStatus = (c) => shared("chat.status")?.[c.id] ?? c.status;
 
 export default class Tabs extends View {
   init(_props, cx) {
     this.pressed = null;
+    this.newOpen = false;
     this.scroll = ScrollHandle.new();
     cx.spawn(async () => {
       for (;;) {
@@ -60,6 +71,21 @@ export default class Tabs extends View {
     else showView(id);
   }
 
+  newMenu(t, button) {
+    const item = ([id, label, icon, action]) => h_flex().id(`tab-new-${id}`).h(32).px(10).gap(10).items_center().rounded(6).cursor_pointer()
+      .text_size(12.8).text_color(t.foreground).hover(s => s.bg(t.hover))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); this.newOpen = false; cx.notify(); action(); })
+      .child(svg(icon).size(15).flex_none().text_color(t.muted))
+      .child(label);
+    return Popover.new("tab-new-menu").open(this.newOpen).anchor("bottom_right")
+      .on_open_change((open, cx) => { this.newOpen = open; cx.notify(); })
+      .trigger(button("tab-new", "+", () => {}))
+      .content(v_flex().w(180).p(4).gap(2).rounded(10).border_1().border_color(t.border).bg(t.popover)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .children(NEW_TABS.map(item)));
+  }
+
   render() {
     const t = theme();
     const space = spaces().find(p => p.active);
@@ -75,7 +101,7 @@ export default class Tabs extends View {
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
-      const program = chatProgram(c.id, panes()) ?? panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
+      const program = chatProgram(c.id, panes()) ?? reviewProgram(c.id, panes()) ?? panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
       const name = tabName(c, panes());
       const tab = h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(6).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.
@@ -109,7 +135,7 @@ export default class Tabs extends View {
       .child(h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(3).overflow_x_scrollbar().track_scroll(this.scroll)
         .on_size_change((_size, cx) => { if (active >= 0) { this.scroll.scroll_to_item(active); cx.notify(); } })
         .children(shown.map(item)))
-      .child(button("tab-new", "+", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512 })))
+      .child(this.newMenu(t, button))
       // The right sidebar's own header has this toggle while it shows.
       .when(Boolean(panel?.hidden), el => el.child(button("rsb-show", svg("mods/right-sidebar/sidebar-right.svg").size(15), toggleSidebar).size(28).text_color(t.muted).tooltip("Show sidebar")))
       .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? svg("mods/tabs-nums/win-min.svg").size(16) : "−", () => run("window.minimize")))

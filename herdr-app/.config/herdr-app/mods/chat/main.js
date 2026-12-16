@@ -262,6 +262,8 @@ export default class Chat extends View {
       this.publish();
       this.setCwd(this.chat.cwd || this.cwd, cx);
       this.loadCatalog(cx);
+      this.opened = true;
+      this.takeInbox();
     });
     this.input.focus();
     cx.spawn(async () => {
@@ -273,6 +275,7 @@ export default class Chat extends View {
       const tabFocused = this.tab != null && focused()?.tab === this.tab;
       if (tabFocused && !this.tabFocused) this.input.focus();
       this.tabFocused = tabFocused;
+      this.takeInbox();
     });
     cx.timer.every(300, cx => {
       if (this.hidden && this.settled) { this.hidden = false; cx.notify(); }
@@ -362,6 +365,22 @@ export default class Chat extends View {
     this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null;
     this.input.set_value("");
     if (chat.title !== "Chat" && this.currentTitle() === "Chat") this.rename(chat.title);
+  }
+  // Text other mods hand this chat (the review tab's comments) through shared "chat.inbox",
+  // keyed by tab id, or "slot:<slot>" for a chat they just opened: appended to the draft.
+  takeInbox() {
+    if (!this.opened || !this.tab) return;
+    const inbox = shared("chat.inbox") || {};
+    const keys = [this.tab, "slot:" + this.slot].filter(k => inbox[k]);
+    if (!keys.length) return;
+    const rest = {...inbox};
+    for (const k of keys) delete rest[k];
+    setShared("chat.inbox", rest);
+    const now = this.input.value().replace(/\s+$/, "");
+    const next = [now, ...keys.map(k => inbox[k].text)].filter(Boolean).join("\n\n");
+    this.input.set_value(next);
+    this.input.set_selected_range({start: next.length, end: next.length});
+    this.input.focus();
   }
   async call(action, payload = {}) {
     const liveTabs = ["sessions","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;

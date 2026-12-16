@@ -73,7 +73,7 @@
     "ctrl-j": "pane-nav.down",
     "ctrl-k": "pane-nav.up",
     "ctrl-l": "pane-nav.right",
-    "cmd-shift-r": "pane-nav.show-pr"
+    "cmd-shift-r": "mod.open:review"
   },
   "mod:chat": {
     "cmd-x": "pane-nav.close",
