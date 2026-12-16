@@ -9,7 +9,8 @@
 // opens a new Review tab on the focused place's repo), and drawn with
 // the Scroller so rows keep ordinary click handlers.
 //
-// Keys, vim-style, on a cursor (cursor.js): h/j/k/l move (j/k cross into the
+// Keys, vim-style, on a cursor (cursor.js) that a click on code also places
+// (shift-click extends a Visual selection): h/j/k/l move (j/k cross into the
 // next/previous file and stop on folds as a whole), ctrl-d/ctrl-u scroll
 // half a page, tab/shift-tab jump between files, z unfolds (or opens a
 // collapsed file), ctrl-c comments on the cursor's line, ctrl-h/ctrl-l
@@ -725,6 +726,30 @@ export default class Review extends View {
     const fileIdx = this.nav.findIndex((x) => x.path === path);
     const stop = this.nav[fileIdx]?.list.find((s) => s.key === key);
     if (stop) this.place({ fileIdx, stop }, 0);
+  }
+
+  // A click on a line's code puts the cursor on the character under the
+  // pointer (`starts`: where the row's wrapped pieces begin). It leaves
+  // Insert and Visual, unless shift extends the Visual selection.
+  clickCode(it, row, side, starts, e, cx) {
+    const pos = e.local_position;
+    if (!pos) return;
+    const zoom = settings().zoom ?? 1;
+    const text = expandTabs(row.text);
+    const piece = Math.max(0, Math.min(starts.length - 1, Math.floor(pos.y / zoom / ROW)));
+    const end = (starts[piece + 1] ?? text.length + 1) - 1;
+    const col = Math.max(starts[piece], Math.min(end, starts[piece] + Math.floor(pos.x / zoom / CELL)));
+    const key = side === "old" ? `o:${row.o}` : `n:${row.n}`;
+    const fileIdx = this.nav.findIndex((x) => x.path === it.f.path);
+    const stop = this.nav[fileIdx]?.list.find((s) => s.key === key);
+    if (!stop) return;
+    const visual = this.mode === "visual" || this.mode === "vline";
+    if (this.mode === "insert") this.exitInsert(cx);
+    else if (visual && !(e.modifiers?.shift && fileIdx === this.here()?.fileIdx)) this.leaveModes(cx);
+    this.pending = null;
+    this.place({ fileIdx, stop }, clampCol(text, col));
+    this.updateSel();
+    cx.notify();
   }
 
   // The character a key types (null for chords like ctrl-d).
@@ -2076,15 +2101,16 @@ export default class Review extends View {
   // The code, one ROW-high line per wrapped piece (`starts`: where each begins).
   // `cursor`: the caret's column on this line, or null; `marks`: the search
   // matches on it; `sel`: the Visual selection's [from, to) columns on it.
-  code(f, row, side, t, starts, cursor = null, marks = null, sel = null) {
-    const p = this.palette;
+  code(it, row, side, t, starts, cursor = null, marks = null, sel = null) {
+    const p = this.palette, f = it.f;
     const spans = markSpans(this.spans(f, row, side), marks, cursor);
     const total = spans.reduce((k, s) => k + s[0].length, 0);
     const piece = ([text, fg, mark]) => div().flex_none().text_color(fg ? githubColor(fg, this.dark) : p.foreground)
       .when(mark === "match", (el) => el.bg(this.dark ? alpha(t.ansi3, "59") : "#fff8c5"))
       .when(mark === "current", (el) => el.bg(this.dark ? t.ansi3 : "#ffdf5d").text_color("#1f2328"))
       .child(text.replace(/ /g, " "));
-    return v_flex().flex_1().min_w(0).h_full().overflow_hidden().font_family(this.mono).text_size(CODE)
+    return v_flex().id(`rv-c-${it.i}-${side}`).flex_1().min_w(0).h_full().overflow_hidden().font_family(this.mono).text_size(CODE)
+      .cursor_text().on_mouse_down("left", (e, cx) => this.clickCode(it, row, side, starts, e, cx))
       .children(starts.map((from, i) => {
         const to = starts[i + 1] ?? total;
         const last = i === starts.length - 1;
@@ -2178,7 +2204,7 @@ export default class Review extends View {
       .child(this.number(it, t, row.o, side, row.k, "o", n, caret != null))
       .child(this.number(it, t, row.n, side, row.k, "n", n, caret != null))
       .child(this.marker(row.k))
-      .child(this.code(f, row, side, t, it.w, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(f, row, side)));
+      .child(this.code(it, row, side, t, it.w, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(f, row, side)));
   }
 
   half(it, t, row, side, key, starts) {
@@ -2193,7 +2219,7 @@ export default class Review extends View {
       .when(this.inRange(it.f, side, n), (el) => el.bg(alpha(t.ansi3, "33")))
       .child(this.number(it, t, n, side, kind, key, n, caret != null))
       .child(this.marker(kind))
-      .child(this.code(it.f, row, side, t, starts, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(it.f, row, side)));
+      .child(this.code(it, row, side, t, starts, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(it.f, row, side)));
   }
 
   splitRow(it, t) {
