@@ -52,13 +52,16 @@ export default class BranchPicker extends View {
     this.generation = 0;
     this.scroll = ScrollHandle.new();
     this.handle = cx.focus_handle();
-    // Bind Enter at the picker context so the search input's native Submit
-    // action cannot consume it before the selected menu row is activated.
+    // Bind Enter at the picker context for screens where the picker itself has
+    // focus (branch actions, remotes). A focused input handles Enter first and
+    // never lets this binding run, so the inputs report it through "submit".
     cx.bind_keys([{ keystroke: "enter", action: "branch-picker.activate", context: "BranchPicker" }]);
     this.input = InputState.new({ placeholder: "Search branches and actions" });
     this.input.on("change", () => { this.query = this.input.value(); this.searchCollapsed = {}; this.at = 0; cx.notify(); });
+    this.input.on("submit", (_e, cx) => this.confirm(cx));
     this.form = InputState.new({ placeholder: "Name or revision" });
     this.form.on("change", () => { this.error = ""; cx.notify(); });
+    this.form.on("submit", (_e, cx) => this.confirm(cx));
     if (!checking()) cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
@@ -336,8 +339,13 @@ export default class BranchPicker extends View {
 
   accept(cx) {
     if (!this.open) return;
-    this.dismissing = false;
     cx.stop_propagation();
+    this.confirm(cx);
+  }
+
+  confirm(cx) {
+    if (!this.open) return;
+    this.dismissing = false;
     if (this.screen?.type === "form") this.submit();
     else this.activate(this.rows()[this.at]);
     cx.notify();

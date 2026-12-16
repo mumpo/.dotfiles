@@ -30,7 +30,7 @@ function harness() {
     : (...args) => { state.drawCalls.push([method, ...args]); return element(); } });
   const api = { load: async () => data(), switchLocal: async name => state.calls.push(["switch", name]),
     create: async (...args) => state.calls.push(["create", ...args]), delete: async name => state.calls.push(["delete", name]),
-    push: async (...args) => state.calls.push(["push", ...args]) };
+    push: async (...args) => state.calls.push(["push", ...args]), pull: async () => state.calls.push(["pull"]) };
   const Class = vm.runInNewContext(source, { ...model, View: class {}, div: element, svg: element, h_flex: element, v_flex: element,
     Popover: { new: element }, Input: { new: element }, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, InputState,
     spaces: () => [{ id: state.active, active: true, folder: "/repo", machine: null, tabs: [{ id: "tab" }] }], panes: () => [], agents: () => [],
@@ -111,6 +111,25 @@ test("Enter folds and unfolds categories with either list or search focus", () =
   state.pressEnter();
   assert.equal(view.rows()[view.at].expanded, false);
   assert.equal(view.rows().some(r => r.branch?.kind === "local"), false);
+});
+
+test("Enter typed in the search or form input activates the selected row", async () => {
+  // A focused input handles Enter itself, so the BranchPicker binding never runs: it arrives as "submit".
+  const { view, state, cx, flush } = harness();
+  assert.equal(view.rows()[view.at].label, "Pull");
+  view.input.handlers.submit({}, cx);
+  await flush();
+  assert.deepEqual(state.calls.filter(c => c[0] === "pull"), [["pull"]]);
+  view.at = view.rows().findIndex(r => r.label === "Local");
+  view.input.handlers.submit({}, cx);
+  assert.equal(view.rows()[view.at].expanded, false);
+  view.at = view.rows().findIndex(r => r.label === "New Branch…");
+  view.input.handlers.submit({}, cx);
+  assert.equal(view.screen.action, "create");
+  view.form.set_value("feature");
+  view.form.handlers.submit({}, cx);
+  await flush();
+  assert.deepEqual(state.calls.find(c => c[0] === "create"), ["create", "feature", null, false]);
 });
 
 test("Ctrl+N/P navigate submenus and Enter activates the selected action", () => {
