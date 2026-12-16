@@ -20,13 +20,14 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
+import { checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, panes, props, readTextFile, run, setShared, settings, shared, spaces, theme, watchFolder, writeTextFile } from "herdr";
 import { Scroller } from "./scroller.js";
 import { githubColor, githubTheme } from "./github-theme.js";
 import { repository } from "./git.js";
 import { contextRows, fingerprint, gapAfter, gapBefore, pairRows, parsePatch, sliceSpans, wrapPoints } from "./diff.js";
 import { TAB, expandTabs, highlight } from "./highlight.js";
-import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, stops } from "./cursor.js";
+import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, stops, walk } from "./cursor.js";
+import * as ed from "./edit.js";
 import { formatComments, where } from "./format.js";
 import { compile, markSpans, matchItems, nextMatch } from "./search.js";
 
@@ -55,6 +56,13 @@ const KEYS = [
   ["ctrl-d  ctrl-u", "Half a page down / up"],
   ["tab  shift-tab", "Next / previous file"],
   ["ctrl-h  ctrl-l", "Old / new side, else the pane there"],
+  ["w  b  e  0  ^  $", "Word / line motions"],
+  ["gg  G", "First / last line"],
+  ["i  a  I  A  o  O", "Insert (working tree only): esc to leave"],
+  ["x  dd  D  cc  C", "Delete / change"],
+  ["yy  p  P", "Yank / put"],
+  ["u  ctrl-r", "Undo / redo"],
+  ["v  V", "Visual: y d x c, ctrl-c comments the lines"],
   ["z", "Show 20 more lines, or open a collapsed file"],
   ["ctrl-c", "Comment on the line (or the file)"],
   ["↵  shift-↵", "Save the comment / new line"],
@@ -150,6 +158,15 @@ export default class Review extends View {
     this.composer = null; // {path, side, start, end, anchor, edit}
     this.cursor = null; // {path, key, i, side, want}
     this.keysOpen = false;
+    this.mode = "normal"; // "normal" | "insert" | "visual" | "vline"
+    this.pending = null; // the first key of d / c / y / g, waiting for its second
+    this.anchor = null; // where Visual began: {path, key, want}
+    this.sel = null; // the Visual selection: {path, cols: Map(stop key -> [from, to]), ...}
+    this.ins = null; // Insert's place: {path, line (1-based), idx}
+    this.register = null; // {linewise, text | lines}
+    this.buffers = new Map(); // path -> {buf, disk, undo, redo, dirty, writing, tick}: files being edited
+    this.loadingBuf = new Set();
+    this.unreadable = new Set();
     this.started = Date.now();
     this.nav = [];
     this.items = [];
@@ -282,7 +299,11 @@ export default class Review extends View {
         const before = new Map(this.files.map((f) => [f.path, f]));
         this.cmp = cmp;
         this.branch = branch;
-        this.files = cmp.files.map((f) => this.prepare(f, before.get(f.path)));
+        // A file with edits not written yet keeps what's on screen.
+        this.files = cmp.files.map((f) => {
+          const old = before.get(f.path), e = this.buffers.get(f.path);
+          return old && e && (e.dirty || e.writing) ? old : this.prepare(f, old);
+        });
         this.error = null;
       } catch (e) {
         if (gen !== this.gen) return;
@@ -407,7 +428,14 @@ export default class Review extends View {
           this.reload(cx);
           continue;
         }
-        if (!changed.some((p) => !p.includes("/.git/") || /\/\.git\/(HEAD|packed-refs|refs\/)/.test(p))) continue;
+        const relevant = changed.filter((p) => !p.includes("/.git/") || /\/\.git\/(HEAD|packed-refs|refs\/)/.test(p));
+        if (!relevant.length) continue;
+        // What this pane just wrote is on screen already.
+        const mine = (p) => {
+          const e = this.buffers.get(p.startsWith(this.root + "/") ? p.slice(this.root.length + 1) : p);
+          return Boolean(e && Date.now() - (e.wrote ?? 0) < 6000);
+        };
+        if (relevant.every(mine)) continue;
         await cx.sleep(2500);
         this.reload(cx);
       }
@@ -522,6 +550,8 @@ export default class Review extends View {
     this.limit = PAGE;
     this.composer = null;
     this.cursor = null;
+    this.mode = "normal";
+    this.pending = this.anchor = this.sel = this.ins = null;
     this.scroll.top = 0;
     this.dirty = true;
   }
@@ -529,6 +559,7 @@ export default class Review extends View {
   // ---- comments -----------------------------------------------------------
 
   lineClick(f, side, line, extend, cx) {
+    this.leaveModes(cx);
     const c = this.composer;
     if (extend && c && !c.edit && c.path === f.path && c.side === side) {
       c.start = Math.min(c.anchor, line);
@@ -541,6 +572,7 @@ export default class Review extends View {
   }
 
   fileComment(f, cx) {
+    this.leaveModes(cx);
     if (!this.isOpen(f, this.viewedMap())) this.open.set(f.path, true);
     this.composer = { path: f.path, side: null, start: null, end: null, anchor: null, edit: null };
     this.draft.focus();
@@ -668,8 +700,11 @@ export default class Review extends View {
       return;
     }
     const at = resolve(this.nav, this.cursor);
+    // Just edited: the line this key names may not be in the diff yet.
+    if (this.cursor.hold && at.stop.key !== this.cursor.key) { this.cursor.i = at.stop.i; return; }
     if (this.cursor.key === "head" && at.stop.key !== "head") at.stop = firstChange(this.nav[at.fileIdx]);
     this.place(at);
+    this.updateSel();
   }
 
   showCursor() {
@@ -685,23 +720,52 @@ export default class Review extends View {
     if (stop) this.place({ fileIdx, stop }, 0);
   }
 
+  // The character a key types (null for chords like ctrl-d).
+  typed(e) {
+    const c = e.key_char;
+    return c && [...c].length === 1 && !/[\x00-\x1f\x7f]/.test(c) && !/^(ctrl|cmd)-/.test(e.keystroke) ? c : null;
+  }
+
   // Returns false for keys it leaves alone.
-  vimKey(k, cx) {
+  vimKey(e, cx) {
+    const k = e.keystroke;
+    const ch = this.typed(e);
     const at = this.here();
     if (!at) return false;
     const f = this.files[this.nav[at.fileIdx].fi];
+    const visual = this.mode === "visual" || this.mode === "vline";
+    if (this.pending) {
+      const first = this.pending;
+      this.pending = null;
+      if (k === "escape") { cx.notify(); return true; }
+      // d, c, y and g only mean something with their pair: another key drops them.
+      this.pairKey(first, ch, at, f, cx);
+      cx.notify();
+      return true;
+    }
+    if (visual && this.visualKey(k, ch, at, f, cx)) {
+      this.updateSel();
+      cx.notify();
+      return true;
+    }
+    if (!visual && this.normalKey(k, ch, at, f, cx)) {
+      cx.notify();
+      return true;
+    }
     switch (k) {
       case "j":
       case "k": {
         const to = step(this.nav, at, this.cursor.side, this.split(), k === "j" ? 1 : -1);
-        if (to) { this.place(to); this.showCursor(); }
+        // A selection stays in its file, and a fold isn't part of it.
+        if (to && (!visual || (to.fileIdx === at.fileIdx && to.stop.row))) { this.place(to); this.showCursor(); }
         break;
       }
       case "h":
       case "l": {
         if (!at.stop.row) break;
-        const text = expandTabs(at.stop.row.text);
-        this.cursor.want = clampCol(text, Math.max(0, clampCol(text, this.cursor.want) + (k === "l" ? 1 : -1)));
+        const raw = this.rawOf(f, at.stop);
+        const i = Math.min(this.idxOf(raw), Math.max(0, raw.length - 1));
+        this.setIdx(raw, k === "l" ? Math.min(raw.length - 1, i + 1) : Math.max(0, i - 1));
         this.showCursor();
         break;
       }
@@ -718,7 +782,516 @@ export default class Review extends View {
       case "shift-n": this.searchJump(-1); break;
       default: return false;
     }
+    if (visual) this.updateSel();
+    this.warm(f, cx);
     cx.notify();
+    return true;
+  }
+
+  // ---- modes ----------------------------------------------------------------
+
+  // The raw text of a stop's line: the file's buffer when it has one (what
+  // an edit works on), else what the row shows.
+  rawOf(f, stop) {
+    const e = this.buffers.get(f.path);
+    const n = stop.key.startsWith("n:") ? Number(stop.key.slice(2)) : null;
+    if (e && n != null && e.buf.lines[n - 1] != null) return e.buf.lines[n - 1];
+    return stop.row?.text ?? "";
+  }
+
+  // The cursor's line number on the new side, else null.
+  lineNo() {
+    return this.cursor?.key.startsWith("n:") ? Number(this.cursor.key.slice(2)) : null;
+  }
+
+  idxOf(raw) {
+    return ed.rawIndex(raw, this.cursor.want);
+  }
+
+  setIdx(raw, idx) {
+    this.cursor.want = ed.displayCol(raw, idx);
+  }
+
+  // A Normal-mode move inside the line; w b e fall to the next / previous line at its ends.
+  motion(c, at, f, cx) {
+    const raw = this.rawOf(f, at.stop);
+    const i = Math.min(this.idxOf(raw), Math.max(0, raw.length - 1));
+    let to;
+    switch (c) {
+      case "0": to = 0; break;
+      case "^": to = ed.firstNonBlank(raw); break;
+      case "$": this.cursor.want = Number.MAX_SAFE_INTEGER; this.showCursor(); return;
+      case "w": to = ed.wordFwd(raw, i); break;
+      case "e": to = ed.wordEnd(raw, i); break;
+      case "b": to = ed.wordBack(raw, i); break;
+    }
+    if (to == null) {
+      // Past the line's last word: the next line's first, or the previous line's last.
+      const next = step(this.nav, at, this.cursor.side, this.split(), c === "b" ? -1 : 1);
+      const visual = this.mode === "visual" || this.mode === "vline";
+      if (!next || !next.stop.row || (visual && next.fileIdx !== at.fileIdx)) return;
+      this.place(next);
+      const line = this.rawOf(this.files[this.nav[next.fileIdx].fi], next.stop);
+      this.setIdx(line, c === "b" ? ed.wordBack(line, line.length) ?? 0 : c === "e" ? ed.wordEnd(line, -1) ?? 0 : ed.firstNonBlank(line));
+    } else this.setIdx(raw, to);
+    this.showCursor();
+  }
+
+  // gg / G
+  edgeLine(last, cx) {
+    const file = this.nav[last ? this.nav.length - 1 : 0];
+    const list = walk(file, this.cursor.side, this.split());
+    const stop = last ? list.at(-1) : list[0];
+    if (!stop || (this.mode !== "normal" && file.path !== this.cursor.path)) return;
+    this.place({ fileIdx: last ? this.nav.length - 1 : 0, stop });
+    this.showCursor();
+  }
+
+  // Keys of Normal mode that aren't plain movement. Returns false for others.
+  normalKey(k, ch, at, f, cx) {
+    const c = ch ?? k;
+    switch (c) {
+      case "w": case "b": case "e": case "0": case "^": case "$": this.motion(c, at, f, cx); return true;
+      case "G": this.edgeLine(true, cx); return true;
+      case "d": case "c": case "y": case "g": this.pending = c; return true;
+      case "v": case "V":
+        if (!at.stop.row) return true;
+        this.mode = c === "v" ? "visual" : "vline";
+        this.anchor = { path: this.cursor.path, key: this.cursor.key, want: this.cursor.want };
+        this.updateSel();
+        return true;
+      case "i": case "a": case "I": case "A": case "o": case "O": case "x": case "D": case "C": case "p": case "P": case "u": case "ctrl-r":
+        this.editKey(c, at, f, cx);
+        return true;
+    }
+    return false;
+  }
+
+  // dd cc yy gg
+  pairKey(first, ch, at, f, cx) {
+    if (first === "g") { if (ch !== "g") return false; this.edgeLine(false, cx); return true; }
+    if (ch !== first) return false;
+    this.editKey(first + first, at, f, cx);
+    return true;
+  }
+
+  // Why the cursor's line can't be edited, or null if it can.
+  noEdit(f) {
+    if (this.head !== null) return "Editing needs the working tree: pick it as the compare side.";
+    if (this.on) return "Editing isn't available in a remote space.";
+    if (f.status === "D" || f.binary || f.parsed?.binary) return `${f.path} is ${f.status === "D" ? "deleted" : "binary"}: nothing to edit.`;
+    if (this.unreadable.has(f.path)) return `${f.path} is too large or isn't text: it can't be edited here.`;
+    if (this.lineNo() == null) return "Only lines of the new side can be edited.";
+    return null;
+  }
+
+  denied(why) {
+    const now = Date.now();
+    if (now - (this.deniedAt ?? 0) < 3000) return;
+    this.deniedAt = now;
+    notify({ title: "Review", body: why, level: "error" });
+  }
+
+  // The file's buffer (read from disk once); calls `then` with it, or lets
+  // the read finish when it isn't there yet (the next key finds it).
+  buffer(f, cx) {
+    const have = this.buffers.get(f.path);
+    if (have || this.loadingBuf.has(f.path) || this.unreadable.has(f.path)) return have ?? null;
+    this.loadingBuf.add(f.path);
+    cx.spawn(async (cx) => {
+      try {
+        const abs = `${this.root}/${f.path}`;
+        const [text, size] = await Promise.all([
+          readTextFile(abs),
+          exec("wc", ["-c", "--", f.path], { cwd: this.root }).then((r) => Number(r.stdout.trim().split(/\s+/)[0])).catch(() => Infinity),
+        ]);
+        // Over what a read returns whole (1 MiB), or not clean text: not edited here.
+        if (text == null || !(size < 1000000) || text.includes("\0") || text.includes("�")) this.unreadable.add(f.path);
+        else if (!this.buffers.has(f.path)) this.buffers.set(f.path, { buf: ed.fromText(text), disk: text, undo: [], redo: [], dirty: false, writing: false, tick: 0 });
+      } catch {
+        this.unreadable.add(f.path);
+      }
+      this.loadingBuf.delete(f.path);
+      cx.notify();
+    });
+    return null;
+  }
+
+  // Reads the cursor's file ahead of an edit, when it could be edited.
+  warm(f, cx) {
+    if (this.head === null && !this.on && f.parsed && !f.binary && f.status !== "D") this.buffer(f, cx);
+  }
+
+  // The state before a change, for u.
+  snapshot(e) {
+    e.undo.push({ lines: e.buf.lines, line: this.lineNo(), want: this.cursor.want });
+    if (e.undo.length > 200) e.undo.shift();
+    e.redo = [];
+  }
+
+  // The cursor on a line of the new side (it may not be in the diff until
+  // the file's diff is run again: `hold` keeps its key until then).
+  cursorAt(path, line, want) {
+    this.cursor = { ...this.cursor, path, key: `n:${line}`, want, side: "new", hold: true };
+  }
+
+  // What an edit does to the screen: the lines of one row typed over in
+  // place, or (a change in the number of lines) nothing until the diff.
+  live(f, line, lines) {
+    for (const h of f.parsed?.hunks ?? []) for (const r of h.rows) if (r.n === line) r.text = lines[line - 1];
+    if (f.newLines) f.newLines[line - 1] = expandTabs(lines[line - 1]);
+    f.v = (this.ver = (this.ver ?? 0) + 1);
+  }
+
+  // Puts a result of edit.js in the buffer. `typing`: only one line's
+  // characters changed (shown now, written after a pause); else written at once.
+  apply(f, e, res, typing, cx, now = false) {
+    e.buf = { ...e.buf, lines: res.lines };
+    e.dirty = true;
+    if (typing) {
+      this.live(f, res.line + 1, res.lines);
+      this.changed(cx);
+      if (now) { this.flushEdit(f.path, cx); return; }
+      const tick = ++e.tick;
+      cx.spawn(async (cx) => {
+        await cx.sleep(400);
+        if (e.tick === tick) this.flushEdit(f.path, cx);
+      });
+    } else this.flushEdit(f.path, cx);
+  }
+
+  // Writes the buffer, then runs the file's diff again; again while keys keep changing it.
+  flushEdit(path, cx) {
+    const e = this.buffers.get(path);
+    if (!e || e.writing) return;
+    e.tick++;
+    e.writing = true;
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          const text = ed.toText(e.buf);
+          if (text !== e.disk) {
+            await writeTextFile(`${this.root}/${path}`, text, e.disk);
+            e.disk = text;
+            e.wrote = Date.now();
+          }
+          const f = this.files.find((x) => x.path === path);
+          if (!f) break;
+          const patch = await this.git.patch(this.cmp, f).catch(() => null);
+          // An untracked file's blob id is how a reload knows it's the same file.
+          const blob = f.untracked ? (await this.git.git(["hash-object", "--", path]).catch(() => "")).trim() || null : f.blob;
+          if (ed.toText(e.buf) !== e.disk) continue;
+          if (patch != null) { this.rediff(f, e, patch, blob); this.changed(cx); }
+          break;
+        }
+        e.dirty = false;
+      } catch (err) {
+        // The file changed under the pane (or can't be written): drop what's held.
+        this.buffers.delete(path);
+        if (this.ins?.path === path) { this.mode = "normal"; this.ins = null; }
+        notify({ title: "Review", body: `Couldn't save ${path}: ${message(err)}`, level: "error" });
+        this.reload(cx);
+      }
+      e.writing = false;
+      cx.notify();
+    });
+  }
+
+  // The file's new diff in place of the old, its colors kept until the text is read again.
+  rediff(f, e, patch, blob) {
+    const next = this.prepare({ ...f, patch, add: null, blob }, null);
+    next.del = next.parsed.hunks.reduce((n, h) => n + h.rows.filter((r) => r.k === "del").length, 0);
+    next.hl = f.hl && { old: f.hl.old, new: f.hl.new && ed.realign(f.hl.new, e.buf.lines, expandTabs) };
+    next.newLines = e.buf.lines.map(expandTabs);
+    next.textState = null;
+    const i = this.files.findIndex((x) => x.path === f.path);
+    if (i < 0) return;
+    if (f.parsed && f.parsed.hunks.length !== next.parsed.hunks.length) this.expanded.delete(f.path);
+    this.files[i] = next;
+    if (this.cursor?.hold) this.cursor.hold = false;
+  }
+
+  // i a I A o O x D C p P u ctrl-r and dd cc yy: Normal mode's edits.
+  editKey(c, at, f, cx) {
+    if (c === "yy") {
+      const raw = this.rawOf(f, at.stop);
+      this.yank({ linewise: true, lines: [raw] }, cx);
+      return;
+    }
+    const why = this.noEdit(f);
+    if (why) { this.denied(why); return; }
+    const e = this.buffer(f, cx);
+    if (!e) return;
+    const lines = e.buf.lines;
+    const line = this.lineNo() - 1;
+    const raw = lines[line] ?? "";
+    const i = Math.min(this.idxOf(raw), Math.max(0, raw.length - 1));
+    let res;
+    switch (c) {
+      case "i": case "a": case "I": case "A": {
+        this.snapshot(e);
+        const idx = c === "i" ? i : c === "a" ? Math.min(i + 1, raw.length) : c === "I" ? ed.firstNonBlank(raw) : raw.length;
+        this.enterInsert(f, e, line, idx);
+        return;
+      }
+      case "o": case "O":
+        this.snapshot(e);
+        res = ed.openLine(lines, line, c === "o");
+        this.apply(f, e, res, false, cx);
+        this.enterInsert(f, e, res.line, res.idx);
+        return;
+      case "x": case "D": {
+        if (!raw) return;
+        this.snapshot(e);
+        res = ed.deleteChars(lines, { line, idx: i }, { line, idx: c === "x" ? i : raw.length - 1 });
+        this.yank({ linewise: false, text: res.removed }, cx, false);
+        break;
+      }
+      case "dd": {
+        this.snapshot(e);
+        res = ed.deleteLines(lines, line, line);
+        this.yank({ linewise: true, lines: res.removed }, cx);
+        break;
+      }
+      case "cc": {
+        this.snapshot(e);
+        const indent = ed.leadingWs(raw);
+        this.yank({ linewise: true, lines: [raw] }, cx, false);
+        res = { lines: lines.map((l, k) => (k === line ? indent : l)), line, idx: indent.length };
+        this.apply(f, e, res, true, cx);
+        this.enterInsert(f, e, line, indent.length);
+        return;
+      }
+      case "C": {
+        this.snapshot(e);
+        if (raw) {
+          res = ed.deleteChars(lines, { line, idx: i }, { line, idx: raw.length - 1 });
+          this.yank({ linewise: false, text: res.removed }, cx, false);
+          this.apply(f, e, res, true, cx);
+        }
+        this.enterInsert(f, e, line, i);
+        return;
+      }
+      case "p": case "P": {
+        const r = this.register;
+        if (!r) return;
+        this.snapshot(e);
+        res = r.linewise ? ed.putLines(lines, line, r.lines, c === "P") : ed.putChars(lines, line, i, r.text, c === "P");
+        break;
+      }
+      case "u": case "ctrl-r": {
+        const from = c === "u" ? e.undo : e.redo, to = c === "u" ? e.redo : e.undo;
+        const s = from.pop();
+        if (!s) return;
+        to.push({ lines: e.buf.lines, line: this.lineNo(), want: this.cursor.want });
+        e.buf = { ...e.buf, lines: s.lines };
+        e.dirty = true;
+        if (s.line != null) this.cursorAt(f.path, Math.min(s.line, s.lines.length), s.want);
+        this.flushEdit(f.path, cx);
+        return;
+      }
+    }
+    if (!res) return;
+    this.apply(f, e, res, c === "x" || c === "D", cx, true);
+    this.cursorAt(f.path, res.line + 1, ed.displayCol(res.lines[res.line] ?? "", res.idx));
+  }
+
+  yank(reg, cx, clip = true) {
+    this.register = reg;
+    if (clip) cx.write_to_clipboard(reg.linewise ? reg.lines.join("\n") + "\n" : reg.text);
+  }
+
+  // ---- Insert ---------------------------------------------------------------
+
+  enterInsert(f, e, line, idx) {
+    this.mode = "insert";
+    this.pending = null;
+    this.ins = { path: f.path, line: line + 1, idx };
+    this.syncInsert(e);
+  }
+
+  // The cursor follows Insert's place.
+  syncInsert(e) {
+    const { path, line, idx } = this.ins;
+    this.cursorAt(path, line, ed.displayCol(e.buf.lines[line - 1] ?? "", idx));
+  }
+
+  // Esc: written now, the caret one back as in vim.
+  exitInsert(cx) {
+    const ins = this.ins, e = ins && this.buffers.get(ins.path);
+    this.mode = "normal";
+    this.ins = null;
+    if (e) {
+      // Nothing typed: nothing to undo.
+      if (e.undo.at(-1)?.lines === e.buf.lines) e.undo.pop();
+      const raw = e.buf.lines[ins.line - 1] ?? "";
+      this.cursorAt(ins.path, ins.line, ed.displayCol(raw, Math.max(0, Math.min(ins.idx, raw.length) - 1)));
+      this.flushEdit(ins.path, cx);
+    }
+    cx.notify();
+  }
+
+  // Whatever mode, back to Normal (a comment is opening).
+  leaveModes(cx) {
+    if (this.mode === "insert") this.exitInsert(cx);
+    this.mode = "normal";
+    this.pending = this.anchor = this.sel = null;
+  }
+
+  insertKey(e, cx) {
+    const k = e.keystroke;
+    const ch = this.typed(e);
+    if (k === "escape") { this.exitInsert(cx); return true; }
+    const { path, line, idx } = this.ins ?? {};
+    const f = this.files.find((x) => x.path === path), en = this.buffers.get(path);
+    if (!f || !en) { this.exitInsert(cx); return true; }
+    const lines = en.buf.lines;
+    let res, typing = true;
+    if (k === "enter" || k === "shift-enter") { res = ed.newline(lines, line - 1, idx); typing = false; }
+    else if (k === "backspace") {
+      res = ed.backspace(lines, line - 1, idx);
+      if (!res) return true;
+      typing = res.line === line - 1;
+    } else if (k === "tab") res = ed.typeText(lines, line - 1, idx, ed.indentUnit(lines));
+    else if (k === "left" || k === "right") {
+      const to = Math.max(0, Math.min(lines[line - 1].length, idx + (k === "right" ? 1 : -1)));
+      this.ins.idx = to;
+      this.syncInsert(en);
+      cx.notify();
+      return true;
+    } else if (ch) res = ed.typeText(lines, line - 1, idx, ch);
+    else return false;
+    this.apply(f, en, res, typing, cx);
+    this.ins = { path, line: res.line + 1, idx: res.idx };
+    this.syncInsert(en);
+    this.showCursor();
+    cx.notify();
+    return true;
+  }
+
+  // ---- Visual ---------------------------------------------------------------
+
+  // The selection from the anchor to the cursor: the stops between (in the
+  // walk of this side) and, per stop, the display columns it covers.
+  updateSel() {
+    this.sel = null;
+    if (this.mode !== "visual" && this.mode !== "vline") return;
+    const at = this.here(), a = this.anchor;
+    const file = at && this.nav[at.fileIdx];
+    const list = file && file.path === a.path ? walk(file, this.cursor.side, this.split()) : null;
+    const ia = list ? list.findIndex((s) => s.key === a.key) : -1, ib = list ? list.indexOf(at.stop) : -1;
+    if (ia < 0 || ib < 0 || !at.stop.row) { this.mode = "normal"; this.anchor = null; return; }
+    const f = this.files[file.fi];
+    const [lo, hi] = ia <= ib ? [ia, ib] : [ib, ia];
+    const stops = list.slice(lo, hi + 1).filter((s) => s.row);
+    const ends = ia <= ib ? [a.want, this.cursor.want] : [this.cursor.want, a.want];
+    const cols = new Map();
+    stops.forEach((s, k) => {
+      const raw = s.row.text, text = expandTabs(raw);
+      let from = 0, to = text.length + 1;
+      if (this.mode === "visual") {
+        const first = k === 0, last = k === stops.length - 1;
+        const w = (col) => Math.min(ed.rawIndex(raw, col), Math.max(0, raw.length - 1));
+        const end = (col) => ed.displayCol(raw, Math.min(w(col) + 1, raw.length));
+        if (first) from = ed.displayCol(raw, w(ends[0]));
+        if (last) to = Math.max(end(ends[1]), from + 1);
+        if (first && last) { const [x, y] = ends[0] <= ends[1] ? ends : [ends[1], ends[0]]; from = ed.displayCol(raw, w(x)); to = Math.max(end(y), from + 1); }
+      }
+      cols.set(s.key, [from, to]);
+    });
+    this.sel = { path: file.path, cols, stops, ends, f };
+  }
+
+  // The selection as a range of the file's buffer, new-side lines only:
+  // {from: {line, idx}, to: {line, idx}} (0-based), or null if it has none.
+  selRange() {
+    const sel = this.sel, e = sel && this.buffers.get(sel.path);
+    if (!sel || !e) return null;
+    const lines = sel.stops.filter((s) => s.key[0] === "n");
+    if (!lines.length) return null;
+    const first = lines[0], last = lines.at(-1);
+    const nA = Number(first.key.slice(2)) - 1, nB = Number(last.key.slice(2)) - 1;
+    const want = (s, w) => Math.min(ed.rawIndex(e.buf.lines[Number(s.key.slice(2)) - 1] ?? "", w), Math.max(0, (e.buf.lines[Number(s.key.slice(2)) - 1] ?? "").length - 1));
+    const isFirst = first === sel.stops[0], isLast = last === sel.stops.at(-1);
+    const same = first === last;
+    let a = isFirst ? want(first, sel.ends[0]) : 0, b = isLast ? want(last, sel.ends[1]) : Math.max(0, (e.buf.lines[nB] ?? "").length - 1);
+    if (same && isFirst && isLast) [a, b] = [Math.min(want(first, sel.ends[0]), want(first, sel.ends[1])), Math.max(want(first, sel.ends[0]), want(first, sel.ends[1]))];
+    return { from: { line: nA, idx: a }, to: { line: nB, idx: b }, e };
+  }
+
+  visualKey(k, ch, at, f, cx) {
+    const c = ch ?? k;
+    switch (c) {
+      case "escape": break;
+      case "v": case "V": {
+        const mode = c === "v" ? "visual" : "vline";
+        this.mode = this.mode === mode ? "normal" : mode;
+        if (this.mode === "normal") { this.anchor = null; this.sel = null; }
+        return true;
+      }
+      case "w": case "b": case "e": case "0": case "^": case "$": this.motion(c, at, f, cx); return true;
+      case "G": this.edgeLine(true, cx); return true;
+      case "g": this.pending = "g"; return true;
+      case "ctrl-c": {
+        const side = this.cursor.side, field = side === "old" ? "o" : "n";
+        const nums = (this.sel?.stops ?? []).map((s) => s.row[field]).filter((n) => n != null);
+        const [start, end] = nums.length ? [Math.min(...nums), Math.max(...nums)] : [null, null];
+        this.leaveModes(cx);
+        if (start == null) return true;
+        this.lineClick(f, side, start, false, cx);
+        this.composer.end = end;
+        this.changed(cx);
+        return true;
+      }
+      case "y": {
+        const stops = this.sel?.stops ?? [];
+        const lines = stops.map((s) => s.row.text);
+        if (this.mode === "vline") this.yank({ linewise: true, lines }, cx);
+        else {
+          const cols = stops.map((s) => this.sel.cols.get(s.key));
+          this.yank({ linewise: false, text: lines.map((l, i) => l.slice(ed.rawIndex(l, cols[i][0]), ed.rawIndex(l, cols[i][1]))).join("\n") }, cx);
+        }
+        this.leaveVisual(cx);
+        return true;
+      }
+      case "d": case "x": case "c": return this.visualChange(c, f, cx);
+      default: return false;
+    }
+    this.leaveVisual(cx);
+    return true;
+  }
+
+  leaveVisual(cx) {
+    this.mode = "normal";
+    this.anchor = this.sel = null;
+    cx.notify();
+  }
+
+  // d x c on the selection: lines or characters of the new side.
+  visualChange(c, f, cx) {
+    const why = this.noEdit(f);
+    if (why) { this.denied(why); return true; }
+    const e = this.buffer(f, cx);
+    const r = e && this.selRange();
+    if (!r) return true;
+    const linewise = this.mode === "vline";
+    this.snapshot(e);
+    let res;
+    if (linewise) {
+      const lines = e.buf.lines;
+      res = c === "c"
+        ? { lines: [...lines.slice(0, r.from.line), "", ...lines.slice(r.to.line + 1)], line: r.from.line, idx: 0, removed: lines.slice(r.from.line, r.to.line + 1) }
+        : ed.deleteLines(lines, r.from.line, r.to.line);
+      this.yank({ linewise: true, lines: res.removed }, cx);
+    } else {
+      res = ed.deleteChars(e.buf.lines, r.from, r.to);
+      this.yank({ linewise: false, text: res.removed }, cx);
+    }
+    this.mode = "normal";
+    this.anchor = this.sel = null;
+    this.apply(f, e, res, false, cx);
+    this.cursorAt(f.path, res.line + 1, ed.displayCol(res.lines[res.line] ?? "", res.idx));
+    if (c === "c") this.enterInsert(f, e, res.line, linewise ? 0 : Math.min(r.from.idx, res.lines[res.line].length));
     return true;
   }
 
@@ -792,6 +1365,7 @@ export default class Review extends View {
   // ctrl-h / ctrl-l (keys.json routes them here over pane-nav): the other
   // half of a split diff, else the pane on that side.
   sideKey(side, cx) {
+    if (this.mode === "insert") return;
     const tab = panes().find((p) => p.pane === focused()?.pane)?.tab;
     if (!this.handle.is_focused() && !(this.tab && tab === this.tab)) return;
     const at = !this.composer && !this.menu && this.split() ? this.here() : null;
@@ -1038,6 +1612,8 @@ export default class Review extends View {
     this.publish();
     if (this.dirty) this.flush(cx);
     this.loadVisible(cx);
+    const at = this.here();
+    if (at) this.warm(this.files[this.nav[at.fileIdx].fi], cx);
     // Showing this pane (its tab selected, or moved to) gives it the keyboard.
     const f = focused();
     const shown = Boolean(this.tab) && f?.tab === this.tab && panes().find((p) => p.pane === f.pane)?.mod === "review";
@@ -1109,12 +1685,17 @@ export default class Review extends View {
           if (e.keystroke === "escape") { this.clearSearch(cx); cx.stop_propagation(); }
           return;
         }
+        // Insert types: every key is its own, whatever else it means.
+        if (this.mode === "insert" && !this.composer && !this.menu) {
+          if (this.insertKey(e, cx)) cx.stop_propagation();
+          return;
+        }
         if (e.keystroke === "escape" && this.composer) { this.cancelComposer(cx); cx.stop_propagation(); }
         else if (e.keystroke === "escape" && this.keysOpen) { this.keysOpen = false; cx.notify(); cx.stop_propagation(); }
         else if (e.key_char === "/" && !this.composer && !this.menu) { this.openSearch(cx); cx.stop_propagation(); }
         else if (e.key_char === "?" && !this.composer && !this.menu) { this.keysOpen = !this.keysOpen; cx.notify(); cx.stop_propagation(); }
         else if (e.keystroke === "cmd-r" || (e.keystroke === "r" && !this.composer)) { this.manual = true; this.reload(cx); cx.stop_propagation(); }
-        else if (!this.composer && !this.menu && this.vimKey(e.keystroke, cx)) cx.stop_propagation();
+        else if (!this.composer && !this.menu && this.vimKey(e, cx)) cx.stop_propagation();
       })
       .child(this.hosted ? this.refBar(t) : this.topBar(t))
       .when(Boolean(this.error && this.cmp), (el) => el.child(div().px(PAD).py(6).text_size(12).text_color(t.blocked).bg(alpha(t.blocked, "14")).child(this.error)))
@@ -1241,6 +1822,7 @@ export default class Review extends View {
         .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.keysOpen = !this.keysOpen; cx.notify(); })
         .child("?"))
       .child(this.searchBox(t))
+      .child(this.modePill(t))
       .child(this.sendMenu(t));
   }
 
@@ -1254,6 +1836,7 @@ export default class Review extends View {
       .child(this.refPicker(t, "head"))
       .child(div().flex_1().min_w(0))
       .child(this.searchBox(t))
+      .child(this.modePill(t))
       .child(this.sendMenu(t));
   }
 
@@ -1478,14 +2061,15 @@ export default class Review extends View {
     const text = expandTabs(row.text);
     const n = side === "old" ? row.o : row.n;
     const line = (side === "old" ? f.hl?.old : f.hl?.new)?.[n - 1];
-    if (line && line.reduce((k, s) => k + s[0].length, 0) === text.length) return line;
+    // Colors from before an edit are used only while they spell the same line.
+    if (line && line.map((s) => s[0]).join("") === text) return line;
     return [[text, null]];
   }
 
   // The code, one ROW-high line per wrapped piece (`starts`: where each begins).
   // `cursor`: the caret's column on this line, or null; `marks`: the search
-  // matches on it.
-  code(f, row, side, t, starts, cursor = null, marks = null) {
+  // matches on it; `sel`: the Visual selection's [from, to) columns on it.
+  code(f, row, side, t, starts, cursor = null, marks = null, sel = null) {
     const p = this.palette;
     const spans = markSpans(this.spans(f, row, side), marks, cursor);
     const total = spans.reduce((k, s) => k + s[0].length, 0);
@@ -1496,11 +2080,20 @@ export default class Review extends View {
     return v_flex().flex_1().min_w(0).h_full().overflow_hidden().font_family(this.mono).text_size(CODE)
       .children(starts.map((from, i) => {
         const to = starts[i + 1] ?? total;
-        const line = h_flex().h(ROW).flex_none().items_center().children(sliceSpans(spans, from, to).map(piece));
-        if (cursor == null || cursor < from || (cursor >= to && i < starts.length - 1)) return line;
+        const last = i === starts.length - 1;
+        let line = h_flex().h(ROW).flex_none().items_center();
+        // The selection behind the text (to the line break on the line's last piece).
+        const a = sel ? Math.max(sel[0], from) : 0, b = sel ? Math.min(sel[1], last ? to + 1 : to) : 0;
+        if (b > a) line = line.relative().child(div().absolute().top(0).left((a - from) * CELL).w((b - a) * CELL).h(ROW).bg(t.selection));
+        line = line.children(sliceSpans(spans, from, to).map(piece));
+        if (cursor == null || cursor < from || (cursor >= to && !last)) return line;
         // Laid over the text, not cut into it: the line keeps its layout.
-        const under = sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
-        return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(CELL).h(ROW - 2).flex().items_center()
+        if (this.mode === "insert") return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(2).h(ROW - 2).bg(this.caret));
+        // Over a tab the block is as wide as the tab, as in vim.
+        const idx = ed.rawIndex(row.text, cursor), tab = row.text[idx] === "\t";
+        const at = tab ? ed.displayCol(row.text, idx) : cursor, cells = tab ? TAB - (at % TAB) : 1;
+        const under = tab ? "" : sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
+        return line.relative().child(div().absolute().top(1).left((at - from) * CELL).w(cells * CELL).h(ROW - 2).flex().items_center()
           .rounded(2).bg(this.caret).text_color(this.caretText).child(under.replace(/ /g, " ")));
       }));
   }
@@ -1511,7 +2104,26 @@ export default class Review extends View {
     const c = this.cursor;
     if (!c || c.i !== it.i || !row) return null;
     if (it.kind === "pair" && c.key[0] !== (side === "old" ? "o" : "n")) return null;
-    return clampCol(expandTabs(row.text), c.want);
+    const text = expandTabs(row.text);
+    // Insert's caret may stand after the last character.
+    return this.mode === "insert" ? Math.min(c.want, text.length) : clampCol(text, c.want);
+  }
+
+  // The Visual selection's columns on a row, or null.
+  selCols(f, row, side) {
+    const m = this.sel;
+    if (!m || m.path !== f.path) return null;
+    return m.cols.get(side === "old" ? `o:${row.o}` : `n:${row.n}`) ?? null;
+  }
+
+  // Which mode the keys are in, and whether this view can be edited.
+  modePill(t) {
+    const names = { normal: "NORMAL", insert: "INSERT", visual: "VISUAL", vline: "V-LINE" };
+    const tint = this.mode === "insert" ? t.ansi2 : this.mode === "normal" ? t.muted : t.ansi5;
+    return h_flex().flex_none().gap(6).items_center()
+      .when(this.head !== null || Boolean(this.on), (el) => el.child(div().text_size(11).text_color(t.dim).child("read-only")))
+      .child(div().id("rv-mode").h(22).px(8).flex().items_center().rounded(5).text_size(11).font_semibold().font_family(this.mono)
+        .text_color(tint).bg(alpha(tint, "26")).child(names[this.mode] ?? "NORMAL"));
   }
 
   selected(it) {
@@ -1562,7 +2174,7 @@ export default class Review extends View {
       .child(this.number(it, t, row.o, side, row.k, "o", n, caret != null))
       .child(this.number(it, t, row.n, side, row.k, "n", n, caret != null))
       .child(this.marker(row.k))
-      .child(this.code(f, row, side, t, it.w, caret, this.matchAt.get(`${it.i}:${side}`)));
+      .child(this.code(f, row, side, t, it.w, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(f, row, side)));
   }
 
   half(it, t, row, side, key, starts) {
@@ -1577,7 +2189,7 @@ export default class Review extends View {
       .when(this.inRange(it.f, side, n), (el) => el.bg(alpha(t.ansi3, "33")))
       .child(this.number(it, t, n, side, kind, key, n, caret != null))
       .child(this.marker(kind))
-      .child(this.code(it.f, row, side, t, starts, caret, this.matchAt.get(`${it.i}:${side}`)));
+      .child(this.code(it.f, row, side, t, starts, caret, this.matchAt.get(`${it.i}:${side}`), this.selCols(it.f, row, side)));
   }
 
   splitRow(it, t) {

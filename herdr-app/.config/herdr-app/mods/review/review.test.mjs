@@ -236,3 +236,79 @@ test("search: spans cut at matches, the one under the caret current", async () =
   assert.deepEqual(sliceSpans(marked, 7, 13), [["oo", null, "match"], [" = ", "#p", null], ["f", "#p", "current"]]);
   assert.equal(markSpans(spans, []), spans);
 });
+
+test("edit: text round trips, CRLF and a missing final newline kept", async () => {
+  const { fromText, toText } = await import("./edit.js");
+  for (const text of ["a\nb\n", "a\nb", "a\r\nb\r\n", "", "\n"]) assert.equal(toText(fromText(text)), text);
+  assert.deepEqual(fromText("a\r\nb\r\n"), { lines: ["a", "b"], eol: "\r\n", finalNewline: true });
+});
+
+test("edit: display columns and raw indexes with tabs and wide units", async () => {
+  const { rawIndex, displayCol } = await import("./edit.js");
+  assert.equal(rawIndex("\tx", 0), 0);
+  assert.equal(rawIndex("\tx", 3), 0);
+  assert.equal(rawIndex("\tx", 4), 1);
+  assert.equal(rawIndex("abc", 9), 3);
+  assert.equal(displayCol("\tx", 1), 4);
+  assert.equal(displayCol("ab\tc", 3), 4);
+  assert.equal(displayCol("a😀b", 3), 3);
+});
+
+test("edit: word motions", async () => {
+  const { wordFwd, wordBack, wordEnd, firstNonBlank } = await import("./edit.js");
+  const s = "foo.bar  baz";
+  assert.equal(wordFwd(s, 0), 3);
+  assert.equal(wordFwd(s, 3), 4);
+  assert.equal(wordFwd(s, 4), 9);
+  assert.equal(wordFwd(s, 9), null);
+  assert.equal(wordEnd(s, 0), 2);
+  assert.equal(wordEnd(s, 2), 3);
+  assert.equal(wordBack(s, 9), 4);
+  assert.equal(wordBack(s, 4), 3);
+  assert.equal(wordBack(s, 0), null);
+  assert.equal(firstNonBlank("   x"), 3);
+  assert.equal(firstNonBlank("   "), 2);
+});
+
+test("edit: type, split with indent, backspace and join", async () => {
+  const { typeText, newline, backspace, indentUnit } = await import("./edit.js");
+  let r = typeText(["ab"], 0, 1, "XY");
+  assert.deepEqual([r.lines, r.idx], [["aXYb"], 3]);
+  r = newline(["  foo bar"], 0, 5);
+  assert.deepEqual([r.lines, r.line, r.idx], [["  foo", "   bar"], 1, 2]);
+  r = backspace(["a", "b"], 1, 0);
+  assert.deepEqual([r.lines, r.line, r.idx], [["ab"], 0, 1]);
+  assert.equal(backspace(["a"], 0, 0), null);
+  assert.equal(backspace(["a😀"], 0, 3).lines[0], "a");
+  assert.equal(indentUnit(["x", "    y", "      z"]), "    ");
+  assert.equal(indentUnit(["x", "\ty"]), "\t");
+});
+
+test("edit: delete, yank and put lines and characters", async () => {
+  const { deleteLines, deleteChars, yankChars, putLines, putChars, openLine } = await import("./edit.js");
+  let r = deleteLines(["a", "b", "c"], 2, 2);
+  assert.deepEqual([r.lines, r.line, r.removed], [["a", "b"], 1, ["c"]]);
+  assert.deepEqual(deleteLines(["a"], 0, 0).lines, [""]);
+  r = deleteChars(["abcdef"], { line: 0, idx: 1 }, { line: 0, idx: 3 });
+  assert.deepEqual([r.lines, r.removed, r.idx], [["aef"], "bcd", 1]);
+  // an end past the line's last character takes the line break
+  r = deleteChars(["ab", "cd"], { line: 0, idx: 1 }, { line: 0, idx: 2 });
+  assert.deepEqual([r.lines, r.removed], [["acd"], "b\n"]);
+  assert.equal(yankChars(["abc", "def", "ghi"], { line: 0, idx: 1 }, { line: 2, idx: 0 }), "bc\ndef\ng");
+  r = putLines(["a", "b"], 0, ["x", "y"], false);
+  assert.deepEqual([r.lines, r.line], [["a", "x", "y", "b"], 1]);
+  r = putChars(["abc"], 0, 0, "ZZ", false);
+  assert.deepEqual([r.lines, r.idx], [["aZZbc"], 2]);
+  r = putChars(["abc"], 0, 1, "p\nq", true);
+  assert.deepEqual([r.lines, r.line, r.idx], [["ap", "qbc"], 0, 1]);
+  r = openLine(["  a", "b"], 0, true);
+  assert.deepEqual([r.lines, r.line, r.idx], [["  a", "  ", "b"], 1, 2]);
+});
+
+test("edit: colors follow an edit, changed lines plain", async () => {
+  const { realign } = await import("./edit.js");
+  const hl = [[["a", "#1"]], [["b", "#2"]], [["c", "#3"]]];
+  assert.deepEqual(realign(hl, ["a", "b", "x", "c"]), [[["a", "#1"]], [["b", "#2"]], [["x", null]], [["c", "#3"]]]);
+  assert.deepEqual(realign(hl, ["a", "c"]), [[["a", "#1"]], [["c", "#3"]]]);
+  assert.deepEqual(realign(hl, ["a", "B", "c"]), [[["a", "#1"]], [["B", null]], [["c", "#3"]]]);
+});
