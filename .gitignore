@@ -19,11 +19,6 @@ claude/.claude/skills/*
 # Backups written by tools when they rewrite a config
 *.bak
 
-# OpenCode generated files and Herdr-managed integration
-opencode/.config/opencode/opencode.json.tui-migration.bak
-opencode/.config/opencode/package-lock.json
-opencode/.config/opencode/plugins/herdr-agent-state.js
-
 # Raycast settings exports
 raycast/.config/raycast/*.rayconfig
 
