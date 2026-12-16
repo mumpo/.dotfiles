@@ -158,6 +158,17 @@ def append_turn(chat, message):
         chat["title"] = " ".join(message["text"].split())[:52] or "Image"
 
 
+def retitle(chat):
+    """Follow the title Claude Code gives the conversation, unless the tab was renamed by hand."""
+    if chat["agent"] != "claude" or not chat["native"] or chat.get("manualTitle"):
+        return False
+    title = history.claude_title(chat["native"])
+    if not title or title == chat["title"]:
+        return False
+    chat["title"] = title
+    return True
+
+
 def assign(db, slot, chat):
     other = db.execute("SELECT slot FROM tabs WHERE chat=?", (chat["id"],)).fetchone()
     if other and other[0] != slot:
@@ -405,6 +416,8 @@ def dispatch(db, action, p):
             db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
         elif action == "title":
             chat["title"] = p["title"]
+            # Only a rename made in the tab bar comes this way: it stops the title following the agent's.
+            chat["manualTitle"] = True
         elif action == "stop":
             stop(chat)
         elif action == "approve":
@@ -447,6 +460,8 @@ def dispatch(db, action, p):
             tool = chat["messages"][p["msg"]]["tools"][p["id"]]
             return {field: tool.get(field) for field in LAZY_FIELDS}
         elif action == "state":
+            if retitle(chat):
+                save(db, chat)
             if chat["job"] and chat.get("pid"):
                 try:
                     os.kill(chat["pid"],0)

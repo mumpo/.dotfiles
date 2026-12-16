@@ -337,6 +337,15 @@ def worktree_cwd(content):
     return None
 
 
+def folder_of(base, path):
+    """`path` (relative to `base`, `~` expanded) when it is an existing folder, else None: a tool's input or output
+    can name a path that isn't real on this machine (a sandbox's `/r/w`), and a chat must never move there."""
+    if not path:
+        return None
+    full = os.path.realpath(os.path.join(base, os.path.expanduser(path)))
+    return full if os.path.isdir(full) else None
+
+
 def agent_info(event):
     """What a task_* event says about a subagent, keyed for the chat's Agent tool record."""
     usage = event.get("usage") or {}
@@ -483,8 +492,14 @@ def claude(chat, update, alive, ask, queued=lambda: False):
                             args_in = b.get("input") or {}
                             detail = args_in.get("description") or args_in.get("command") or args_in.get("file_path") or args_in.get("pattern") or ""
                             update("status", (b.get("name", "tool") + (": " + " ".join(str(detail).split())[:80] if detail else "")) + "…")
+                            # Entering an existing worktree by path names the folder in the call itself; the result
+                            # text varies (and is a refusal when the session is already there).
+                            if b.get("name") == "EnterWorktree" and isinstance(args_in.get("path"), str):
+                                entered = folder_of(chat["cwd"], args_in["path"])
+                                if entered:
+                                    update("cwd", entered)
                         if kind == "user" and b.get("type") == "tool_result":
-                            moved = worktree_cwd(b.get("content"))
+                            moved = folder_of(chat["cwd"], worktree_cwd(b.get("content")))
                             if moved:
                                 update("cwd", moved)
                         if b.get("type") in ("tool_use","tool_result"):

@@ -166,14 +166,40 @@ class Protocol(unittest.TestCase):
         self.assertIn(("delta","hello"), updates)
         self.assertIn(("native","c"),updates)
 
+    def worktree_folder(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        return os.path.realpath(folder.name)
+
     def test_claude_worktree_moves_the_chat(self):
-        note = "Created worktree at \u201c/repo/.claude/worktrees/w\u201d on branch \u201cb\u201d."
+        where = self.worktree_folder()
+        note = "Created worktree at \u201c%s\u201d on branch \u201cb\u201d." % where
         events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"EnterWorktree","input":{"name":"w"}}},
                   {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":note}]}},
                   {"type":"result","result":"ok"},
                   {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
         sent, updates = self.simulate("claude", events, True)
-        self.assertIn(("cwd", "/repo/.claude/worktrees/w"), updates)
+        self.assertIn(("cwd", where), updates)
+
+    def test_claude_enter_worktree_by_path_moves_the_chat(self):
+        where = self.worktree_folder()
+        events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"EnterWorktree","input":{"path":where}}},
+                  {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"EnterWorktree","input":{"path":where}}]}},
+                  {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"Cannot enter worktree: %s is the current working directory." % where}]}},
+                  {"type":"result","result":"ok"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, updates = self.simulate("claude", events, True)
+        self.assertIn(("cwd", where), updates)
+
+    def test_claude_worktree_outside_this_machine_keeps_the_folder(self):
+        # A path that isn't a folder here (Claude's sandbox says `/r/w`) must not become the chat's cwd.
+        events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"EnterWorktree","input":{"path":"/r/w"}}},
+                  {"type":"assistant","message":{"content":[{"type":"tool_use","id":"t","name":"EnterWorktree","input":{"path":"/r/w"}}]}},
+                  {"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"Created worktree at “/r/w” on branch “b”."}]}},
+                  {"type":"result","result":"ok"},
+                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, updates = self.simulate("claude", events, True)
+        self.assertFalse([u for u in updates if u[0] == "cwd"])
 
     def test_codex_approval_and_stream(self):
         events = [{"id":1,"result":{}},{"id":2,"result":{"thread":{"id":"c"}}},

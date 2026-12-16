@@ -36,6 +36,33 @@ def all_native_files():
         yield "claude", path.stem, path, "", None
 
 
+TITLE_TAIL = 256 * 1024
+
+
+def claude_title(session):
+    """The latest title Claude Code gave a session: its generated one, or a /rename (whichever came last).
+    Only the end of the transcript is read: the title is rewritten as the conversation goes on."""
+    for path in (CLAUDE / "projects").glob(f"*/{session}.jsonl"):
+        try:
+            with path.open("rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, stream.tell() - TITLE_TAIL))
+                lines = stream.read().decode("utf-8", "ignore").split("\n")
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"ai-title"' not in line and '"custom-title"' not in line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            title = entry.get("customTitle") if entry.get("type") == "custom-title" else entry.get("aiTitle")
+            if title:
+                return " ".join(title.split())
+    return ""
+
+
 def transcript(agent, path, cwd, info=None):
     """Messages and title of a native transcript. `cwd=None` accepts any folder; `info` receives the one found."""
     messages = []

@@ -278,6 +278,12 @@ export default class Chat extends View {
       const tabFocused = this.tab != null && focused()?.tab === this.tab;
       if (tabFocused && !this.tabFocused) this.input.focus();
       this.tabFocused = tabFocused;
+      // Render's focus call can precede the note field's mount: focus it again once it exists.
+      const a = this.chat?.approval;
+      if (a && !("allow" in a) && a.name !== "AskUserQuestion" && this.noteFocused !== a.token && this.approvalToken === a.token) {
+        this.noteFocused = a.token;
+        this.denyNote.focus();
+      }
       this.takeInbox();
     });
     cx.timer.every(300, cx => {
@@ -297,7 +303,9 @@ export default class Chat extends View {
         });
         return;
       }
-      if (!this.chat.job) return;
+      // The agent may retitle the conversation just after its turn ends: keep asking for a few more ticks.
+      if (!this.chat.job && !(this.titleRecheck > 0)) return;
+      if (!this.chat.job) this.titleRecheck--;
       this.polling = true;
       const version = this.generation;
       this.call("state").then(c => {
@@ -309,6 +317,9 @@ export default class Chat extends View {
           // Approving a plan switches the mode on the worker's side; follow it.
           if (c.options?.permission !== this.chat.options?.permission) this.options.permission = c.options?.permission;
           this.chat = c;
+          if (ended) this.titleRecheck = 20;
+          // Follow the agent's own title for the conversation, unless the tab was renamed by hand.
+          if (!c.manualTitle && c.title !== "Chat" && c.title !== this.currentTitle() && this.currentTitle() === this.observedTitle) this.rename(c.title);
           if (this.follow) { this.stick = true; this.tail = ended ? 4 : 2; }
           else if (c.rev !== this.seen) this.unread = true;
         }
@@ -573,6 +584,9 @@ export default class Chat extends View {
   decide(cx, allow, extra = {}) {
     const a = this.chat?.approval;
     if (!a || "allow" in a) return;
+    // The note's submit and the key handler can both fire for one Enter.
+    if (this.decidedToken === a.token) return;
+    this.decidedToken = a.token;
     this.denyNote.set_value("");
     this.task(cx, async () => { this.chat = await this.call("approve", {token:a.token, allow, ...extra}); });
   }
@@ -637,6 +651,15 @@ export default class Chat extends View {
     }
     if (event.key === "escape" && this.chat?.approval && !("allow" in this.chat.approval)) {
       this.decide(cx, false);
+      cx.stop_propagation();
+      return;
+    }
+    // Enter answers the card even when the note field doesn't hold the keyboard
+    // (its focus can be lost to the composer); with a note typed, it denies with it.
+    if (event.key === "enter" && !event.modifiers?.shift && !this.menu && !this.confirm
+      && this.chat?.approval && !("allow" in this.chat.approval) && this.chat.approval.name !== "AskUserQuestion") {
+      const message = this.denyNote.value().trim();
+      this.decide(cx, !message, {message});
       cx.stop_propagation();
       return;
     }
