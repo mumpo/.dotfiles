@@ -151,13 +151,13 @@ export function wrapPoints(text, cols) {
   return starts;
 }
 
-// The [text, color] spans covering characters [from, to).
+// The [text, color, ...] spans covering characters [from, to).
 export function sliceSpans(spans, from, to) {
   const out = [];
   let at = 0;
-  for (const [text, fg] of spans) {
+  for (const [text, fg, ...rest] of spans) {
     const end = at + text.length;
-    if (end > from && at < to) out.push([text.slice(Math.max(0, from - at), Math.min(text.length, to - at)), fg]);
+    if (end > from && at < to) out.push([text.slice(Math.max(0, from - at), Math.min(text.length, to - at)), fg, ...rest]);
     at = end;
     if (at >= to) break;
   }

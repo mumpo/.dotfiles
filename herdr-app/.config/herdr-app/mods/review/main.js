@@ -14,7 +14,9 @@
 // half a page, tab/shift-tab jump between files, z unfolds (or opens a
 // collapsed file), ctrl-c comments on the cursor's line, ctrl-h/ctrl-l
 // switch halves of a split diff (keys.json's `mod:review`), ctrl-o opens
-// the file in nvim in a new tab, ctrl-m toggles Viewed.
+// the file in nvim in a new tab, ctrl-m toggles Viewed. `/` searches the
+// shown lines as nvim does (search.js): Enter highlights the matches and
+// goes to the next one, n / N move between them, Esc in the field clears it.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover, Input, InputState, Textarea, TextareaState } from "gpui-base";
@@ -26,6 +28,7 @@ import { contextRows, fingerprint, gapAfter, gapBefore, pairRows, parsePatch, sl
 import { TAB, expandTabs, highlight } from "./highlight.js";
 import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, stops } from "./cursor.js";
 import { formatComments, where } from "./format.js";
+import { compile, markSpans, matchItems, nextMatch } from "./search.js";
 
 const ICON = "mods/review";
 const UI = "Inter Variable";
@@ -57,6 +60,8 @@ const KEYS = [
   ["↵  shift-↵", "Save the comment / new line"],
   ["ctrl-m", "Toggle Viewed, then the next file"],
   ["ctrl-o", "Open in nvim at the cursor"],
+  ["/", "Search (↵ to find, esc to clear)"],
+  ["n  N", "Next / previous match"],
   ["r", "Refresh"],
   ["?", "These keys"],
   ["esc", "Close a comment, menu or this list"],
@@ -152,6 +157,21 @@ export default class Review extends View {
     this.refFilter = InputState.new({ placeholder: "Filter branches and commits, or type a revision" });
     this.refFilter.on("change", (_e, cx) => cx.notify());
     this.refFilter.on("submit", (_e, cx) => this.pickFirst(cx));
+    this.search = null; // {pattern, re}: the highlighted search
+    this.lastPattern = "";
+    this.matches = [];
+    this.matchAt = new Map(); // "<item>:<side>" -> [{col, len}]
+    this.searching = false; // the search field has the keyboard
+    this.findField = InputState.new({ placeholder: "Search" });
+    this.findField.on("focus", (_e, cx) => { this.searching = true; cx.notify(); });
+    this.findField.on("blur", (_e, cx) => { this.searching = false; cx.notify(); });
+    this.findField.on("submit", (_e, cx) => this.commitSearch(cx));
+    this.findField.on("change", (_e, cx) => {
+      // The `/` that opened the field, if it was typed into it too.
+      if (this.opening && Date.now() - this.opening < 50 && this.findField.value() === "/") this.findField.set_value("");
+      this.opening = 0;
+      cx.notify();
+    });
     this.draft = TextareaState.new({ rows: 4, placeholder: "Leave a comment  (↵ to save, ⇧↵ for a new line, Esc to cancel)" });
     this.draft.set_rows(4);
     this.draft.on("submit", (e, cx) => {
@@ -693,6 +713,9 @@ export default class Review extends View {
       case "ctrl-c": this.commentAt(at, f, cx); break;
       case "ctrl-o": this.openInEditor(at, f); break;
       case "ctrl-m": this.toggleViewed(at, f, cx); break;
+      case "n": this.searchJump(1); break;
+      case "N":
+      case "shift-n": this.searchJump(-1); break;
       default: return false;
     }
     cx.notify();
@@ -780,6 +803,93 @@ export default class Review extends View {
     run("pane.go", { direction: side === "old" ? "left" : "right" });
   }
 
+  // ---- search -------------------------------------------------------------
+
+  openSearch(cx) {
+    this.keysOpen = false;
+    this.findField.set_value("");
+    this.opening = Date.now();
+    this.findField.focus();
+    cx.notify();
+  }
+
+  // Enter: highlight the pattern (an empty one: the last again) and go to
+  // the next match from the cursor.
+  commitSearch(cx) {
+    const pattern = this.findField.value() || this.lastPattern;
+    const re = compile(pattern);
+    if (!re) { this.clearSearch(cx); return; }
+    this.search = { pattern, re };
+    this.lastPattern = pattern;
+    this.findField.set_value(pattern);
+    this.findField.blur();
+    this.handle.focus();
+    this.changed(cx);
+    this.searchJump(1);
+  }
+
+  clearSearch(cx) {
+    this.search = null;
+    this.wrapped = false;
+    this.findField.set_value("");
+    this.findField.blur();
+    this.takeKeys();
+    this.changed(cx);
+  }
+
+  findMatches(items) {
+    this.matches = this.search ? matchItems(items, this.search.re, (r) => expandTabs(r.text)) : [];
+    this.matchAt = new Map();
+    for (const m of this.matches) {
+      const key = `${m.i}:${m.side}`;
+      if (!this.matchAt.has(key)) this.matchAt.set(key, []);
+      this.matchAt.get(key).push(m);
+    }
+  }
+
+  // Where the cursor is, as a place among the matches.
+  cursorSpot(at = this.here()) {
+    if (!at) return { i: -1, side: null, col: -1 };
+    const { stop } = at;
+    return { i: stop.i, side: stop.side, col: stop.row ? clampCol(expandTabs(stop.row.text), this.cursor.want) : -1 };
+  }
+
+  // The next (1) or previous (-1) match from the cursor, wrapping.
+  searchJump(dir) {
+    if (!this.search) return;
+    const hit = nextMatch(this.matches, this.cursorSpot(), dir);
+    if (!hit) return;
+    const { match: m } = hit;
+    const fileIdx = this.nav.findIndex((f) => f.list.some((s) => s.i === m.i && s.side === m.side));
+    if (fileIdx < 0) return;
+    this.place({ fileIdx, stop: this.nav[fileIdx].list.find((s) => s.i === m.i && s.side === m.side) }, m.col);
+    this.wrapped = hit.wrapped;
+    this.showCursor();
+  }
+
+  // The match under the cursor's index, or -1.
+  currentMatch() {
+    const at = this.here();
+    if (!at?.stop.row) return -1;
+    const { i, side, col } = this.cursorSpot(at);
+    return this.matches.findIndex((m) => m.i === i && m.side === side && col >= m.col && col < m.col + m.len);
+  }
+
+  searchBox(t) {
+    const total = this.matches.length;
+    const k = this.search && total ? this.currentMatch() : -1;
+    const count = this.searching || !this.search ? null
+      : !total ? "No match"
+      : `${this.wrapped ? "W " : ""}${k >= 0 ? k + 1 : "?"}/${total}`;
+    return h_flex().id("rv-search").h(28).w(this.narrow ? 150 : 220).flex_shrink(1).min_w(100).px(8).gap(6).items_center().rounded(6)
+      .border_1().border_color(this.searching ? t.accent : t.border).bg(t.surface)
+      .on_mouse_down("left", stop)
+      .child(div().flex_none().text_size(12.5).font_family(this.mono).text_color(t.dim).child("/"))
+      .child(Input.new(this.findField).flex_1().min_w(0).text_size(12.5).font_family(this.mono))
+      .when(Boolean(count), (el) => el.child(div().flex_none().text_size(11.5).font_family(this.mono)
+        .text_color(total ? t.muted : t.blocked).child(count)));
+  }
+
   // ---- items --------------------------------------------------------------
 
   // The page as rows of known height: per file a header, then (when open)
@@ -823,6 +933,7 @@ export default class Review extends View {
     this.items = items;
     this.headers = new Map(items.filter((it) => it.kind === "header").map((it) => [it.fi, it]));
     this.scroll.measure(items.map((it) => it.h));
+    this.findMatches(items);
     this.nav = stops(items);
     this.settleCursor();
   }
@@ -993,8 +1104,14 @@ export default class Review extends View {
         if (!this.composer) this.handle.focus();
       })
       .on_key_down((e, cx) => {
+        // The search field takes the keys typed in it; Esc clears the search.
+        if (this.searching) {
+          if (e.keystroke === "escape") { this.clearSearch(cx); cx.stop_propagation(); }
+          return;
+        }
         if (e.keystroke === "escape" && this.composer) { this.cancelComposer(cx); cx.stop_propagation(); }
         else if (e.keystroke === "escape" && this.keysOpen) { this.keysOpen = false; cx.notify(); cx.stop_propagation(); }
+        else if (e.key_char === "/" && !this.composer && !this.menu) { this.openSearch(cx); cx.stop_propagation(); }
         else if (e.key_char === "?" && !this.composer && !this.menu) { this.keysOpen = !this.keysOpen; cx.notify(); cx.stop_propagation(); }
         else if (e.keystroke === "cmd-r" || (e.keystroke === "r" && !this.composer)) { this.manual = true; this.reload(cx); cx.stop_propagation(); }
         else if (!this.composer && !this.menu && this.vimKey(e.keystroke, cx)) cx.stop_propagation();
@@ -1123,6 +1240,7 @@ export default class Review extends View {
         .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Keys (?)")
         .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.keysOpen = !this.keysOpen; cx.notify(); })
         .child("?"))
+      .child(this.searchBox(t))
       .child(this.sendMenu(t));
   }
 
@@ -1135,6 +1253,7 @@ export default class Review extends View {
       .child(this.iconButton(t, "rv-swap", "swap", this.head === null ? "Pick a branch or commit to compare to swap" : "Swap base and compare", (cx) => this.swap(cx), { disabled: this.head === null }))
       .child(this.refPicker(t, "head"))
       .child(div().flex_1().min_w(0))
+      .child(this.searchBox(t))
       .child(this.sendMenu(t));
   }
 
@@ -1364,12 +1483,16 @@ export default class Review extends View {
   }
 
   // The code, one ROW-high line per wrapped piece (`starts`: where each begins).
-  // `cursor`: the caret's column on this line, or null.
-  code(f, row, side, t, starts, cursor = null) {
+  // `cursor`: the caret's column on this line, or null; `marks`: the search
+  // matches on it.
+  code(f, row, side, t, starts, cursor = null, marks = null) {
     const p = this.palette;
-    const spans = this.spans(f, row, side);
+    const spans = markSpans(this.spans(f, row, side), marks, cursor);
     const total = spans.reduce((k, s) => k + s[0].length, 0);
-    const piece = ([text, fg]) => div().flex_none().text_color(fg ? githubColor(fg, this.dark) : p.foreground).child(text.replace(/ /g, " "));
+    const piece = ([text, fg, mark]) => div().flex_none().text_color(fg ? githubColor(fg, this.dark) : p.foreground)
+      .when(mark === "match", (el) => el.bg(this.dark ? alpha(t.ansi3, "59") : "#fff8c5"))
+      .when(mark === "current", (el) => el.bg(this.dark ? t.ansi3 : "#ffdf5d").text_color("#1f2328"))
+      .child(text.replace(/ /g, " "));
     return v_flex().flex_1().min_w(0).h_full().overflow_hidden().font_family(this.mono).text_size(CODE)
       .children(starts.map((from, i) => {
         const to = starts[i + 1] ?? total;
@@ -1439,7 +1562,7 @@ export default class Review extends View {
       .child(this.number(it, t, row.o, side, row.k, "o", n, caret != null))
       .child(this.number(it, t, row.n, side, row.k, "n", n, caret != null))
       .child(this.marker(row.k))
-      .child(this.code(f, row, side, t, it.w, caret));
+      .child(this.code(f, row, side, t, it.w, caret, this.matchAt.get(`${it.i}:${side}`)));
   }
 
   half(it, t, row, side, key, starts) {
@@ -1454,7 +1577,7 @@ export default class Review extends View {
       .when(this.inRange(it.f, side, n), (el) => el.bg(alpha(t.ansi3, "33")))
       .child(this.number(it, t, n, side, kind, key, n, caret != null))
       .child(this.marker(kind))
-      .child(this.code(it.f, row, side, t, starts, caret));
+      .child(this.code(it.f, row, side, t, starts, caret, this.matchAt.get(`${it.i}:${side}`)));
   }
 
   splitRow(it, t) {

@@ -191,3 +191,48 @@ test("columns: clamped, and as nvim bytes", () => {
   assert.equal(byteCol("\tx", 4), 1);
   assert.equal(byteCol("é\tx", 4), 3);
 });
+
+test("search: vim magic patterns as RegExps", async () => {
+  const { compile, findIn } = await import("./search.js");
+  const hits = (p, text) => findIn(compile(p), text).map((m) => text.substr(m.col, m.len));
+  assert.equal(compile(""), null);
+  assert.deepEqual(hits("foo", "foo Foo foo"), ["foo", "foo"]);
+  assert.deepEqual(hits("\\cfoo", "foo Foo"), ["foo", "Foo"]);
+  assert.deepEqual(hits("a+b", "aab a+b"), ["a+b"]);
+  assert.deepEqual(hits("a\\+b", "aab a+b"), ["aab"]);
+  assert.deepEqual(hits("f(x)", "f(x) fx"), ["f(x)"]);
+  assert.deepEqual(hits("\\(ab\\)\\+", "ababc"), ["abab"]);
+  assert.deepEqual(hits("\\<is\\>", "this is"), ["is"]);
+  assert.deepEqual(hits("\\v(ab)+", "ababc"), ["abab"]);
+  assert.deepEqual(hits("a.c", "abc a.c"), ["abc", "a.c"]);
+  assert.deepEqual(hits("^x", "x x"), ["x"]);
+  assert.deepEqual(hits("x*", "axx"), ["xx"]);
+  assert.deepEqual(hits("[", "a[b"), ["["]);
+});
+
+test("search: matches in page order, n / N wrap", async () => {
+  const { compile, matchItems, nextMatch } = await import("./search.js");
+  const items = [
+    { kind: "header", i: 0 },
+    { kind: "pair", i: 1, l: { k: "del", text: "foo bar" }, r: { k: "add", text: "bar foo" } },
+    { kind: "line", i: 2, row: { k: "del", text: "foo" } },
+  ];
+  const ms = matchItems(items, compile("foo"), (r) => r.text);
+  assert.deepEqual(ms.map((m) => [m.i, m.side, m.col]), [[1, "old", 0], [1, "new", 4], [2, "old", 0]]);
+  assert.deepEqual(nextMatch(ms, { i: 1, side: "old", col: 0 }, 1).index, 1);
+  assert.deepEqual(nextMatch(ms, { i: 0, side: null, col: -1 }, 1).index, 0);
+  assert.equal(nextMatch(ms, { i: 2, side: "old", col: 0 }, 1).wrapped, true);
+  assert.deepEqual(nextMatch(ms, { i: 1, side: "old", col: 0 }, -1), { match: ms[2], index: 2, wrapped: true });
+  assert.equal(nextMatch(ms, { i: 2, side: "old", col: 0 }, -1).index, 1);
+  assert.equal(nextMatch([], { i: 0, side: null, col: 0 }, 1), null);
+});
+
+test("search: spans cut at matches, the one under the caret current", async () => {
+  const { markSpans } = await import("./search.js");
+  const { sliceSpans } = await import("./diff.js");
+  const spans = [["const ", "#k"], ["foo", null], [" = foo", "#p"]];
+  const marked = markSpans(spans, [{ col: 6, len: 3 }, { col: 12, len: 3 }], 13);
+  assert.deepEqual(marked, [["const ", "#k", null], ["foo", null, "match"], [" = ", "#p", null], ["foo", "#p", "current"]]);
+  assert.deepEqual(sliceSpans(marked, 7, 13), [["oo", null, "match"], [" = ", "#p", null], ["f", "#p", "current"]]);
+  assert.equal(markSpans(spans, []), spans);
+});
