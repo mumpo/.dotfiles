@@ -6,7 +6,8 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { panes, props, run, theme, home, layout } from "herdr";
+import { panes, props, run, theme, home, layout, settings, shared } from "herdr";
+import { reviewBar } from "./review-bar.js";
 
 // Match the first visible tab frame, including the active child of a stack.
 function paneFrame(node) {
@@ -62,8 +63,13 @@ export default class Pane extends View {
     if (!p) return div();
     // A chat pane draws its own UI edge to edge: no title row, only the chat's background.
     if (p.mod === "chat") return div().size_full().bg(t.background);
-    // A review pane has its own bar: no title row, only that bar's color.
-    if (p.mod === "review") return div().size_full().bg(t.chrome);
+    // A review pane's bar is drawn here, in place of a title row.
+    if (p.mod === "review") {
+      return div().id(`pane-head-${p.pane}`).size_full()
+        .on_size_change((size, cx) => { const w = size.width / (settings().zoom ?? 1); if (w !== this.width) { this.width = w; cx.notify(); } })
+        .on_click(() => run("pane.focus", { pane: p.pane }))
+        .child(reviewBar(t, p.tab, shared("review.bar")?.[p.tab], this.width ?? 1200));
+    }
     const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);
     const st = p.status;

@@ -60,18 +60,42 @@ export class Scroller {
 
   // Scroll just enough to show item `i` (with `margin` px around it), or
   // put it in the middle: on the next draw, once the rows are measured.
-  reveal(i, { center = false, margin = 0 } = {}) {
-    this.pending = { i, center, margin };
+  // `marginTop` (default `margin`) keeps room for what's pinned on top.
+  reveal(i, { center = false, margin = 0, marginTop = margin } = {}) {
+    this.pending = { i, center, margin, marginTop };
   }
 
-  apply({ i, center, margin }) {
+  apply({ i, center, margin, marginTop = margin }) {
     if (i < 0 || i >= this.sizes.length) return;
     const a = this.offsets[i];
     const b = this.offsets[i + 1];
     if (center) this.top = a - (this.height - (b - a)) / 2;
-    else if (a - margin < this.top) this.top = a - margin;
+    else if (a - marginTop < this.top) this.top = a - marginTop;
     else if (b + margin > this.top + this.height) this.top = b + margin - this.height;
     this.clamp();
+  }
+
+  // Slides `top` to `target` (ease-out, ~140 ms): a burst of frames that
+  // ends on arrival, or when the wheel, the thumb or another move takes over.
+  glide(target, cx) {
+    this.stopGlide();
+    target = Math.max(0, Math.min(target, this.total() - (this.height || this.viewportHeight)));
+    const from = this.top, t0 = Date.now();
+    if (Math.abs(target - from) < 1) { this.top = target; cx.notify(); return; }
+    this.gliding = target;
+    this.glideTask = cx.timer.every(16, (cx) => {
+      if (this.gliding !== target) return;
+      const p = Math.min(1, (Date.now() - t0) / 140);
+      this.top = from + (target - from) * (1 - (1 - p) ** 3);
+      if (p >= 1) this.stopGlide();
+      cx.notify();
+    });
+  }
+
+  stopGlide() {
+    this.glideTask?.cancel();
+    this.glideTask = null;
+    this.gliding = null;
   }
 
   // The element: `render(i)` builds item i. Wheel, size and the thumb are
@@ -116,6 +140,7 @@ export class Scroller {
         cx.notify();
       })
       .on_scroll_wheel((e, cx) => {
+        this.stopGlide();
         const before = [this.top, this.left];
         if (e.modifiers?.shift && !e.delta.x) this.left -= e.delta.y;
         else {
@@ -152,6 +177,7 @@ export class Scroller {
             .bg(t.border)
             .hover((s) => s.bg(t.input ?? t.muted))
             .on_mouse_down("left", (ev, cx) => {
+              this.stopGlide();
               this.dragging = { axis: "y", y: ev.position.y, top: this.top };
               cx.stop_propagation();
             }),

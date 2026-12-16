@@ -79,6 +79,10 @@
     "cmd-x": "pane-nav.close",
     "cmd-t": "pane-nav.new-tab"
   },
+  "mod:review": {
+    "ctrl-h": "review.side-left",
+    "ctrl-l": "review.side-right"
+  },
   "terminal": {
     "cmd-f": "terminal.search",
     "cmd-c": "terminal.copy",

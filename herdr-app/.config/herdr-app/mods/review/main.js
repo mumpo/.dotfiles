@@ -8,15 +8,23 @@
 // Opened through `mod.open {name: "review"}` (an invisible overlay copy that
 // opens a new Review tab on the focused place's repo), and drawn with
 // the Scroller so rows keep ordinary click handlers.
+//
+// Keys, vim-style, on a cursor (cursor.js): h/j/k/l move (j/k cross into the
+// next/previous file and stop on folds as a whole), ctrl-d/ctrl-u scroll
+// half a page, tab/shift-tab jump between files, z unfolds (or opens a
+// collapsed file), ctrl-c comments on the cursor's line, ctrl-h/ctrl-l
+// switch halves of a split diff (keys.json's `mod:review`), ctrl-o opens
+// the file in nvim in a new tab, ctrl-m toggles Viewed.
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Popover, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { checking, closeOverlay, exec, focused, home, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
+import { checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, panes, props, run, setShared, settings, shared, spaces, theme, watchFolder } from "herdr";
 import { Scroller } from "./scroller.js";
 import { githubColor, githubTheme } from "./github-theme.js";
 import { repository } from "./git.js";
 import { contextRows, fingerprint, gapAfter, gapBefore, pairRows, parsePatch, sliceSpans, wrapPoints } from "./diff.js";
-import { expandTabs, highlight } from "./highlight.js";
+import { TAB, expandTabs, highlight } from "./highlight.js";
+import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, stops } from "./cursor.js";
 import { formatComments, where } from "./format.js";
 
 const ICON = "mods/review";
@@ -37,6 +45,22 @@ const LARGE = 1500;
 const WORKTREE = "Working tree";
 // Files drawn per page; "Show more" adds another page.
 const PAGE = 300;
+// What `?` lists.
+const KEYS = [
+  ["j  k", "Next / previous line (a fold is one stop)"],
+  ["h  l", "Column left / right"],
+  ["ctrl-d  ctrl-u", "Half a page down / up"],
+  ["tab  shift-tab", "Next / previous file"],
+  ["ctrl-h  ctrl-l", "Old / new side, else the pane there"],
+  ["z", "Show 20 more lines, or open a collapsed file"],
+  ["ctrl-c", "Comment on the line (or the file)"],
+  ["↵  shift-↵", "Save the comment / new line"],
+  ["ctrl-m", "Toggle Viewed, then the next file"],
+  ["ctrl-o", "Open in nvim at the cursor"],
+  ["r", "Refresh"],
+  ["?", "These keys"],
+  ["esc", "Close a comment, menu or this list"],
+];
 
 const token = () => Date.now().toString(36) + Math.random().toString(36).slice(2);
 const short = (sha) => sha?.slice(0, 7) ?? null;
@@ -56,6 +80,26 @@ function location() {
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
   const modCwd = pane && !pane.terminal ? shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab] : null;
   return { cwd: modCwd || pane?.cwd || f?.cwd || space?.folder || home(), on: space?.machine ?? null, space: space?.id ?? null };
+}
+
+// Whether the shown layout's pane header is github-pane, which draws this
+// pane's bar in its row.
+function hostedBar() {
+  const frame = (node) => {
+    if (!node || node.hidden) return null;
+    if (node.content?.tab && node.content.pane) return node.content.pane;
+    let children = node.children ?? [];
+    if (node.type === "stack") {
+      const visible = children.filter((c) => !c.hidden);
+      children = [visible.find((c) => c.id === node.active) ?? visible[0]];
+    }
+    for (const c of children) {
+      const found = frame(c);
+      if (found) return found;
+    }
+    return null;
+  };
+  return frame(layout())?.header?.content?.mod === "github-pane";
 }
 
 // The overlay copy: open a new Review tab on the focused place's repo.
@@ -99,15 +143,28 @@ export default class Review extends View {
     this.menu = null; // "base" | "head" | "send"
     this.refs = null;
     this.composer = null; // {path, side, start, end, anchor, edit}
+    this.cursor = null; // {path, key, i, side, want}
+    this.keysOpen = false;
+    this.started = Date.now();
+    this.nav = [];
     this.items = [];
     this.sig = null;
     this.refFilter = InputState.new({ placeholder: "Filter branches and commits, or type a revision" });
     this.refFilter.on("change", (_e, cx) => cx.notify());
     this.refFilter.on("submit", (_e, cx) => this.pickFirst(cx));
-    this.draft = TextareaState.new({ rows: 4, placeholder: "Leave a comment  (⌘↵ to save, Esc to cancel)" });
+    this.draft = TextareaState.new({ rows: 4, placeholder: "Leave a comment  (↵ to save, ⇧↵ for a new line, Esc to cancel)" });
     this.draft.set_rows(4);
     this.draft.on("submit", (e, cx) => {
-      if (!e.secondary) return;
+      // Shift+Enter: the textarea has already typed the newline.
+      if (e.shift) return;
+      // Enter: take back out the newline the textarea typed, then save.
+      if (!e.secondary) {
+        const at = this.draft.selected_range().end, value = this.draft.value();
+        if (value[at - 1] === "\n") {
+          this.draft.set_value(value.slice(0, at - 1) + value.slice(at));
+          this.draft.set_selected_range({ start: at - 1, end: at - 1 });
+        }
+      }
       this.saveComment(cx);
     });
     if (checking()) return;
@@ -116,8 +173,13 @@ export default class Review extends View {
       return;
     }
     cx.spawn(async (cx) => this.identify(cx));
-    cx.spawn(async () => {
-      for (;;) if (await nextCommand() === "focus") this.handle.focus();
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "focus") this.takeKeys();
+        else if (c === "side-left") this.sideKey("old", cx);
+        else if (c === "side-right") this.sideKey("new", cx);
+      }
     });
     cx.spawn(async (cx) => this.start(cx));
     cx.timer.every(150, (cx) => this.tick(cx));
@@ -125,9 +187,18 @@ export default class Review extends View {
 
   async close() {
     if (!this.tab) return;
-    const roots = { ...(shared("review.root") ?? {}) };
-    delete roots[this.tab];
-    setShared("review.root", roots);
+    for (const key of ["review.root", "review.bar", "review.do"]) {
+      const all = { ...(shared(key) ?? {}) };
+      if (!(this.tab in all)) continue;
+      delete all[this.tab];
+      setShared(key, all);
+    }
+  }
+
+  // The keyboard: the comment being written, else the cursor.
+  takeKeys() {
+    if (this.composer) this.draft.focus();
+    else this.handle.focus();
   }
 
   // ---- identity: this tab's id, found by its launch name ----------------
@@ -406,6 +477,7 @@ export default class Review extends View {
 
   async pick(which, rev, cx) {
     this.menu = null;
+    this.takeKeys();
     if (rev !== null) {
       try { await this.git.resolve(rev); } catch (e) { notify({ title: "Review", body: message(e), level: "error" }); cx.notify(); return; }
     }
@@ -429,6 +501,7 @@ export default class Review extends View {
     this.forced.clear();
     this.limit = PAGE;
     this.composer = null;
+    this.cursor = null;
     this.scroll.top = 0;
     this.dirty = true;
   }
@@ -550,6 +623,163 @@ export default class Review extends View {
     this.changed(cx);
   }
 
+  // ---- keyboard cursor ----------------------------------------------------
+
+  // Where the cursor is now: {fileIdx, stop} over `this.nav`, or null.
+  here() {
+    return this.cursor && this.nav.length ? resolve(this.nav, this.cursor) : null;
+  }
+
+  place(at, want = this.cursor?.want ?? 0) {
+    const { stop } = at;
+    this.cursor = { path: this.nav[at.fileIdx].path, key: stop.key, i: stop.i, side: stop.side ?? this.cursor?.side ?? "new", want };
+  }
+
+  // After a rebuild: the cursor back on its stop (its item may have moved),
+  // or first placed on the first change once the first file has loaded. A
+  // cursor waiting on a file's header goes to its first change when the
+  // file opens or loads.
+  settleCursor() {
+    if (!this.nav.length) return;
+    if (!this.cursor) {
+      const file = this.nav[0];
+      if (file.list[0].key === "head" && this.items[file.head + 1]?.text === "Loading…") return;
+      this.place({ fileIdx: 0, stop: firstChange(file) }, 0);
+      return;
+    }
+    const at = resolve(this.nav, this.cursor);
+    if (this.cursor.key === "head" && at.stop.key !== "head") at.stop = firstChange(this.nav[at.fileIdx]);
+    this.place(at);
+  }
+
+  showCursor() {
+    this.scroll.stopGlide();
+    this.scroll.reveal(this.cursor.i, { margin: 3 * ROW, marginTop: HEADER + 2 * ROW });
+  }
+
+  // A click on a line number puts the cursor there too.
+  cursorTo(path, side, line) {
+    const key = `${side === "old" ? "o" : "n"}:${line}`;
+    const fileIdx = this.nav.findIndex((x) => x.path === path);
+    const stop = this.nav[fileIdx]?.list.find((s) => s.key === key);
+    if (stop) this.place({ fileIdx, stop }, 0);
+  }
+
+  // Returns false for keys it leaves alone.
+  vimKey(k, cx) {
+    const at = this.here();
+    if (!at) return false;
+    const f = this.files[this.nav[at.fileIdx].fi];
+    switch (k) {
+      case "j":
+      case "k": {
+        const to = step(this.nav, at, this.cursor.side, this.split(), k === "j" ? 1 : -1);
+        if (to) { this.place(to); this.showCursor(); }
+        break;
+      }
+      case "h":
+      case "l": {
+        if (!at.stop.row) break;
+        const text = expandTabs(at.stop.row.text);
+        this.cursor.want = clampCol(text, Math.max(0, clampCol(text, this.cursor.want) + (k === "l" ? 1 : -1)));
+        this.showCursor();
+        break;
+      }
+      case "ctrl-d": this.halfPage(at, 1, cx); break;
+      case "ctrl-u": this.halfPage(at, -1, cx); break;
+      case "tab": this.jumpFile(at.fileIdx + 1, cx); break;
+      case "shift-tab": this.jumpFile(at.fileIdx - 1, cx); break;
+      case "z": this.unfold(at, f, cx); break;
+      case "ctrl-c": this.commentAt(at, f, cx); break;
+      case "ctrl-o": this.openInEditor(at, f); break;
+      case "ctrl-m": this.toggleViewed(at, f, cx); break;
+      default: return false;
+    }
+    cx.notify();
+    return true;
+  }
+
+  // Half a page down (1) or up (-1), the cursor keeping its place on screen
+  // (brought on screen first if it was off it).
+  halfPage(at, dir, cx) {
+    const s = this.scroll;
+    const height = s.height || s.viewportHeight || 800;
+    const from = s.gliding ?? s.top;
+    const half = Math.floor(height / 2);
+    const top = Math.max(0, Math.min(s.total() - height, from + dir * half));
+    const y = s.offsets[at.stop.i];
+    const target = top === from ? y + dir * half : top + Math.max(HEADER, Math.min(height - 2 * ROW, y - from));
+    const to = nearestAt(this.nav, this.cursor.side, this.split(), s.offsets, target);
+    if (to) this.place(to);
+    s.glide(top, cx);
+  }
+
+  // The cursor on a file's first change, its header at the top (or the
+  // cursor near the bottom, when the change is further down than that).
+  jumpFile(fileIdx, cx) {
+    const file = this.nav[fileIdx];
+    if (!file) return;
+    this.place({ fileIdx, stop: firstChange(file) });
+    const s = this.scroll;
+    const height = s.height || s.viewportHeight || 800;
+    const top = s.offsets[file.head];
+    const bottom = s.offsets[this.cursor.i + 1] + 3 * ROW;
+    s.glide(bottom - top > height ? bottom - height : top, cx);
+  }
+
+  unfold(at, f, cx) {
+    const { stop } = at;
+    if (stop.fold != null) this.expand(f, stop.fold, cx);
+    else if (stop.key === "large") { this.forced.add(f.path); this.fetchFile(f, cx); this.changed(cx); }
+    else if (stop.key === "head" && !this.isOpen(f, this.viewedMap())) this.toggle(f, cx);
+  }
+
+  commentAt(at, f, cx) {
+    const { stop } = at;
+    if (stop.row) this.lineClick(f, stop.key[0] === "o" ? "old" : "new", Number(stop.key.slice(2)), false, cx);
+    else if (stop.key === "head") this.fileComment(f, cx);
+    else return;
+    const card = this.items.findIndex((it) => it.kind === "composer");
+    if (card >= 0) this.scroll.reveal(card, { margin: ROW, marginTop: HEADER });
+  }
+
+  // The file in nvim, in a new tab, at the cursor (a deleted line: the
+  // nearest line the new version has).
+  openInEditor(at, f) {
+    if (f.status === "D") { notify({ title: "Review", body: `${f.path} is deleted in this version.`, level: "error" }); return; }
+    const { stop } = at;
+    const onNew = stop.key.startsWith("n:");
+    const near = onNew ? stop : this.nav[at.fileIdx].list.filter((s) => s.row?.n != null)
+      .reduce((b, s) => (!b || Math.abs(s.i - stop.i) < Math.abs(b.i - stop.i) ? s : b), null);
+    const line = near?.row.n ?? 1;
+    const col = onNew ? byteCol(stop.row.text, clampCol(expandTabs(stop.row.text), this.cursor.want), TAB) : 0;
+    run("tab.new", { name: f.path.split("/").pop(), folder: this.root, ...(this.space ? { space: this.space } : {}), argv: ["nvim", `+call cursor(${line}, ${col + 1})`, "--", f.path] });
+  }
+
+  // Viewed folds the file and moves on to the next one.
+  toggleViewed(at, f, cx) {
+    if (!f.fp) return;
+    const viewed = this.isViewed(f);
+    this.setViewed(f, !viewed, cx);
+    if (viewed) return;
+    const next = this.nav.findIndex((x) => x.path === f.path) + 1;
+    if (next > 0 && this.nav[next]) this.jumpFile(next, cx);
+  }
+
+  // ctrl-h / ctrl-l (keys.json routes them here over pane-nav): the other
+  // half of a split diff, else the pane on that side.
+  sideKey(side, cx) {
+    const tab = panes().find((p) => p.pane === focused()?.pane)?.tab;
+    if (!this.handle.is_focused() && !(this.tab && tab === this.tab)) return;
+    const at = !this.composer && !this.menu && this.split() ? this.here() : null;
+    if (at && this.cursor.side !== side) {
+      if (!at.stop.side) { this.cursor.side = side; cx.notify(); return; }
+      const to = otherSide(this.nav[at.fileIdx], at.stop, side);
+      if (to) { this.place({ fileIdx: at.fileIdx, stop: to }); this.showCursor(); cx.notify(); return; }
+    }
+    run("pane.go", { direction: side === "old" ? "left" : "right" });
+  }
+
   // ---- items --------------------------------------------------------------
 
   // The page as rows of known height: per file a header, then (when open)
@@ -593,6 +823,8 @@ export default class Review extends View {
     this.items = items;
     this.headers = new Map(items.filter((it) => it.kind === "header").map((it) => [it.fi, it]));
     this.scroll.measure(items.map((it) => it.h));
+    this.nav = stops(items);
+    this.settleCursor();
   }
 
   // One file's items: header, then (when open) comments, hunks and rows.
@@ -695,6 +927,12 @@ export default class Review extends View {
     this.publish();
     if (this.dirty) this.flush(cx);
     this.loadVisible(cx);
+    // Showing this pane (its tab selected, or moved to) gives it the keyboard.
+    const f = focused();
+    const shown = Boolean(this.tab) && f?.tab === this.tab && panes().find((p) => p.pane === f.pane)?.mod === "review";
+    if (shown && !this.shown) this.takeKeys();
+    this.shown = shown;
+    this.hostBar(cx);
   }
 
   flush(cx) {
@@ -731,6 +969,12 @@ export default class Review extends View {
     this.palette = githubTheme(dark);
     this.dark = dark;
     this.mono = (settings().font_family ?? "JetBrains Mono").replace(/\s+Light$/, "");
+    // The caret dims while the keyboard is elsewhere.
+    const keys = this.handle.is_focused();
+    this.caret = keys ? t.accent : alpha(t.muted, "80");
+    this.caretText = keys ? t.accent_foreground : t.foreground;
+
+    this.hosted = hostedBar();
 
     let body;
     if (this.error && !this.cmp) body = this.message(t, this.error, true);
@@ -744,14 +988,21 @@ export default class Review extends View {
     return v_flex().id("review").size_full()
       .on_size_change((size, cx) => { const w = size.width / (settings().zoom ?? 1); if (w !== this.width) { this.width = w; cx.notify(); } }).bg(t.background).text_color(t.foreground).font_family(UI).text_size(13)
       .track_focus(this.handle)
-      .on_mouse_down("left", () => { if (!this.composer) this.handle.focus(); })
+      .on_mouse_down("left", (_e, cx) => {
+        if (this.keysOpen) { this.keysOpen = false; cx.notify(); }
+        if (!this.composer) this.handle.focus();
+      })
       .on_key_down((e, cx) => {
         if (e.keystroke === "escape" && this.composer) { this.cancelComposer(cx); cx.stop_propagation(); }
+        else if (e.keystroke === "escape" && this.keysOpen) { this.keysOpen = false; cx.notify(); cx.stop_propagation(); }
+        else if (e.key_char === "?" && !this.composer && !this.menu) { this.keysOpen = !this.keysOpen; cx.notify(); cx.stop_propagation(); }
         else if (e.keystroke === "cmd-r" || (e.keystroke === "r" && !this.composer)) { this.manual = true; this.reload(cx); cx.stop_propagation(); }
+        else if (!this.composer && !this.menu && this.vimKey(e.keystroke, cx)) cx.stop_propagation();
       })
-      .child(this.topBar(t))
+      .child(this.hosted ? this.refBar(t) : this.topBar(t))
       .when(Boolean(this.error && this.cmp), (el) => el.child(div().px(PAD).py(6).text_size(12).text_color(t.blocked).bg(alpha(t.blocked, "14")).child(this.error)))
-      .child(body);
+      .child(div().relative().flex_1().min_h(0).w_full().flex().flex_col().child(body)
+        .when(this.keysOpen, (el) => el.child(div().absolute().top(4).right(PAD).child(this.keysList(t)))));
   }
 
   message(t, text, error = false) {
@@ -786,7 +1037,7 @@ export default class Review extends View {
       case "tail": return this.wrap(it, this.tailRow(it, t));
       case "note": return this.wrap(it, this.note(it, t));
       case "composer": return this.wrap(it, this.composerCard(it, t));
-      case "large": return this.wrap(it, this.sides(t, h_flex().size_full().px(16).gap(10).items_center()
+      case "large": return this.wrap(it, this.sides(t, h_flex().size_full().px(16).gap(10).items_center().when(this.selected(it), (el) => el.border_1().border_color(this.caret))
         .child(div().text_color(t.muted).child(`Large diff: ${it.f.rows ?? it.f.add} lines.`))
         .child(this.button(t, `rv-load-${it.i}`, "Load diff", (cx) => { this.forced.add(it.f.path); this.fetchFile(it.f, cx); this.changed(cx); }))));
       default: return this.wrap(it, this.sides(t, div().size_full().px(16).flex().items_center().text_color(t.dim).child(it.text ?? "")));
@@ -867,7 +1118,88 @@ export default class Review extends View {
         .text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Refresh (r)")
         .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.manual = true; this.reload(cx); })
         .child(this.loading && this.manual ? svg(`${ICON}/refresh.svg`).size(14).spin(900) : svg(`${ICON}/refresh.svg`).size(14)))
+      .child(div().id("rv-keys").size(26).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
+        .text_size(13).font_semibold().text_color(this.keysOpen ? t.foreground : t.muted).when(this.keysOpen, (el) => el.bg(t.selected))
+        .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Keys (?)")
+        .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); this.keysOpen = !this.keysOpen; cx.notify(); })
+        .child("?"))
       .child(this.sendMenu(t));
+  }
+
+  // Under a header that carries the rest of the bar (hostedBar): the two
+  // revisions on the left, sending on the right.
+  refBar(t) {
+    this.narrow = (this.width ?? 1200) < 900;
+    return h_flex().h(44).flex_none().px(PAD).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome).overflow_hidden()
+      .child(this.refPicker(t, "base"))
+      .child(this.iconButton(t, "rv-swap", "swap", this.head === null ? "Pick a branch or commit to compare to swap" : "Swap base and compare", (cx) => this.swap(cx), { disabled: this.head === null }))
+      .child(this.refPicker(t, "head"))
+      .child(div().flex_1().min_w(0))
+      .child(this.sendMenu(t));
+  }
+
+  keysList(t) {
+    return v_flex().w(400).p(8).gap(2).rounded(10).border_1().border_color(t.border).bg(t.popover).shadow_lg()
+      .on_mouse_down("left", stop)
+      .child(div().px(6).pb(4).text_size(11.5).font_semibold().text_color(t.dim).child("Keys"))
+      .children(KEYS.map(([key, what]) => h_flex().h(24).px(6).gap(10).items_center()
+        .child(div().w(120).flex_none().text_size(12).font_family(this.mono).text_color(t.foreground).child(key))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(what))));
+  }
+
+  // ---- the bar in the pane header ------------------------------------------
+
+  // github-pane draws a title and the view controls in this pane's header
+  // row; the revisions and sending stay in the pane (refBar). It reads
+  // "review.bar" and hands its clicks back through "review.do", both by tab.
+  hostBar(cx) {
+    if (!this.tab || !this.hosted) return;
+    const { add, del, viewed, anyOpen } = this.sums ?? { add: 0, del: 0, viewed: 0, anyOpen: true };
+    const bar = {
+      folder: (this.root ?? this.cwd ?? "").split("/").filter(Boolean).pop() ?? "", keys: Boolean(this.keysOpen),
+      ready: Boolean(this.cmp), files: this.files.length, add, del, viewed, anyOpen, split: this.split(),
+      spinning: Boolean(this.loading && this.manual),
+    };
+    const text = JSON.stringify(bar);
+    if (text !== this.barText) {
+      this.barText = text;
+      setShared("review.bar", { ...(shared("review.bar") ?? {}), [this.tab]: bar });
+    }
+    const a = shared("review.do")?.[this.tab];
+    if (!a || a.at <= (this.lastAction ?? this.started)) return;
+    this.lastAction = a.at;
+    this.barAction(a.action, cx);
+  }
+
+  barAction(action, cx) {
+    const { anyOpen } = this.sums ?? { anyOpen: true };
+    switch (action) {
+      case "fold": this.setAllOpen(!anyOpen, cx); break;
+      case "layout": setShared("review.split", !this.split()); this.splitView = !this.split(); this.changed(cx); break;
+      case "refresh": this.manual = true; this.reload(cx); break;
+      case "keys": this.keysOpen = !this.keysOpen; this.closeMenu(cx); break;
+    }
+    cx.notify();
+  }
+
+  openMenu(which, cx) {
+    if (which === "send" && !this.comments().length) return;
+    this.menu = which;
+    this.keysOpen = false;
+    if (which !== "send") {
+      this.refFilter.set_value("");
+      this.refFilter.focus();
+      this.loadRefs(cx);
+    }
+    cx.notify();
+  }
+
+  closeMenu(cx) {
+    const ref = this.menu === "base" || this.menu === "head";
+    this.menu = null;
+    if (ref) this.refFilter.blur();
+    this.takeKeys();
+    cx.notify();
   }
 
   refLabel(which) {
@@ -883,15 +1215,7 @@ export default class Review extends View {
       .child(div().text_size(12.5).font_family(this.mono).truncate().child(this.refLabel(which)))
       .child(svg(`${ICON}/chevron-down.svg`).size(12).flex_none().text_color(t.dim));
     return Popover.new(`rv-pop-${which}`).open(openNow).anchor("bottom_left")
-      .on_open_change((open, cx) => {
-        this.menu = open ? which : null;
-        if (open) {
-          this.refFilter.set_value("");
-          this.refFilter.focus();
-          this.loadRefs(cx);
-        }
-        cx.notify();
-      })
+      .on_open_change((open, cx) => (open ? this.openMenu(which, cx) : this.closeMenu(cx)))
       .trigger(trigger)
       .content(openNow ? this.refList(t, which) : div());
   }
@@ -996,7 +1320,7 @@ export default class Review extends View {
     while (blocks.length < 5) blocks.push(alpha(t.muted, "40"));
     const count = this.comments().filter((c) => c.path === f.path).length;
     const inner = h_flex().id(`rv-${id}`).size_full().pl(6).pr(8).gap(6).items_center().bg(t.surface)
-      .border_1().border_color(t.border).rounded_t(6).when(!it.open, (el) => el.rounded_b(6))
+      .border_1().border_color(this.selected(it) ? this.caret : t.border).rounded_t(6).when(!it.open, (el) => el.rounded_b(6))
       .cursor_pointer()
       .on_click((_e, cx) => this.toggle(f, cx))
       .child(div().size(26).flex_none().flex().items_center().justify_center().text_color(t.muted)
@@ -1040,14 +1364,35 @@ export default class Review extends View {
   }
 
   // The code, one ROW-high line per wrapped piece (`starts`: where each begins).
-  code(f, row, side, t, starts) {
+  // `cursor`: the caret's column on this line, or null.
+  code(f, row, side, t, starts, cursor = null) {
     const p = this.palette;
     const spans = this.spans(f, row, side);
     const total = spans.reduce((k, s) => k + s[0].length, 0);
+    const piece = ([text, fg]) => div().flex_none().text_color(fg ? githubColor(fg, this.dark) : p.foreground).child(text.replace(/ /g, " "));
     return v_flex().flex_1().min_w(0).h_full().overflow_hidden().font_family(this.mono).text_size(CODE)
-      .children(starts.map((from, i) => h_flex().h(ROW).flex_none().items_center()
-        .children(sliceSpans(spans, from, starts[i + 1] ?? total).map(([text, fg]) =>
-          div().flex_none().text_color(fg ? githubColor(fg, this.dark) : p.foreground).child(text.replace(/ /g, " "))))));
+      .children(starts.map((from, i) => {
+        const to = starts[i + 1] ?? total;
+        const line = h_flex().h(ROW).flex_none().items_center().children(sliceSpans(spans, from, to).map(piece));
+        if (cursor == null || cursor < from || (cursor >= to && i < starts.length - 1)) return line;
+        // Laid over the text, not cut into it: the line keeps its layout.
+        const under = sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
+        return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(CELL).h(ROW - 2).flex().items_center()
+          .rounded(2).bg(this.caret).text_color(this.caretText).child(under.replace(/ /g, " ")));
+      }));
+  }
+
+  // The caret's column when the cursor is on this item's `row` (a split
+  // row: on that half), else null.
+  caretCol(it, row, side) {
+    const c = this.cursor;
+    if (!c || c.i !== it.i || !row) return null;
+    if (it.kind === "pair" && c.key[0] !== (side === "old" ? "o" : "n")) return null;
+    return clampCol(expandTabs(row.text), c.want);
+  }
+
+  selected(it) {
+    return this.cursor?.i === it.i;
   }
 
   inRange(f, side, n) {
@@ -1056,15 +1401,20 @@ export default class Review extends View {
   }
 
   // A line number; clicking it comments on `line` (default: this number) of `side`.
-  number(it, t, n, side, kind, key, line = n) {
+  number(it, t, n, side, kind, key, line = n, active = false) {
     const p = this.palette;
     const bg = kind === "add" ? p.additionGutter : kind === "del" ? p.deletionGutter : null;
     const fg = kind === "add" ? p.additionMarker : kind === "del" ? p.deletionMarker : p.muted;
     return div().id(`rv-n-${it.i}-${key}`).w(this.numW).h_full().flex_none()
       .font_family(this.mono).text_size(CODE).text_color(fg)
       .when(Boolean(bg), (el) => el.bg(bg))
+      .when(active, (el) => el.bg(alpha(t.accent, "40")).text_color(t.foreground))
       .when(n != null, (el) => el.cursor_pointer().hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
-        .on_click((e, cx) => { cx.stop_propagation(); this.lineClick(it.f, side, line, Boolean(e.modifiers?.shift), cx); }))
+        .on_click((e, cx) => {
+          cx.stop_propagation();
+          if (!e.modifiers?.shift) this.cursorTo(it.f.path, side, line);
+          this.lineClick(it.f, side, line, Boolean(e.modifiers?.shift), cx);
+        }))
       .child(div().h(ROW).pr(10).flex().items_center().justify_end().child(n == null ? "" : String(n)));
   }
 
@@ -1082,13 +1432,14 @@ export default class Review extends View {
     const n = side === "old" ? row.o : row.n;
     const bg = row.k === "add" ? p.addition : row.k === "del" ? p.deletion : null;
     const picked = this.inRange(f, side, n);
+    const caret = this.caretCol(it, row, side);
     return this.sides(t, h_flex().size_full().overflow_hidden())
       .when(Boolean(bg), (el) => el.bg(bg))
       .when(picked, (el) => el.bg(alpha(t.ansi3, "33")))
-      .child(this.number(it, t, row.o, side, row.k, "o", n))
-      .child(this.number(it, t, row.n, side, row.k, "n", n))
+      .child(this.number(it, t, row.o, side, row.k, "o", n, caret != null))
+      .child(this.number(it, t, row.n, side, row.k, "n", n, caret != null))
       .child(this.marker(row.k))
-      .child(this.code(f, row, side, t, it.w));
+      .child(this.code(f, row, side, t, it.w, caret));
   }
 
   half(it, t, row, side, key, starts) {
@@ -1097,12 +1448,13 @@ export default class Review extends View {
     const kind = row.k === "ctx" ? "ctx" : side === "old" ? "del" : "add";
     const n = side === "old" ? row.o : row.n;
     const bg = kind === "add" ? p.addition : kind === "del" ? p.deletion : null;
+    const caret = this.caretCol(it, row, side);
     return h_flex().flex_1().min_w(0).h_full().overflow_hidden()
       .when(Boolean(bg), (el) => el.bg(bg))
       .when(this.inRange(it.f, side, n), (el) => el.bg(alpha(t.ansi3, "33")))
-      .child(this.number(it, t, n, side, kind, key))
+      .child(this.number(it, t, n, side, kind, key, n, caret != null))
       .child(this.marker(kind))
-      .child(this.code(it.f, row, side, t, starts));
+      .child(this.code(it.f, row, side, t, starts, caret));
   }
 
   splitRow(it, t) {
@@ -1116,9 +1468,11 @@ export default class Review extends View {
     const { hunk: h, f, hi } = it;
     const can = it.hidden > 0;
     const gutter = this.split() ? this.numW : this.numW * 2;
-    return this.sides(t, h_flex().size_full().bg(alpha(t.accent, "14")))
-      .child(div().id(`rv-x-${it.i}`).w(gutter).h_full().flex_none().flex().items_center().justify_center().bg(alpha(t.accent, "26"))
-        .text_color(t.accent)
+    const sel = can && this.selected(it);
+    return this.sides(t, h_flex().size_full().bg(alpha(t.accent, sel ? "33" : "14")))
+      .when(sel, (el) => el.border_1().border_color(this.caret))
+      .child(div().id(`rv-x-${it.i}`).w(gutter).h_full().flex_none().flex().items_center().justify_center().bg(sel ? this.caret : alpha(t.accent, "26"))
+        .text_color(sel ? this.caretText : t.accent)
         .when(can, (el) => el.cursor_pointer().hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
           .tooltip(`Show ${Math.min(STEP, it.hidden)} more lines`)
           .on_click((_e, cx) => { cx.stop_propagation(); this.expand(f, hi, cx); }))
@@ -1129,9 +1483,11 @@ export default class Review extends View {
 
   tailRow(it, t) {
     const gutter = this.split() ? this.numW : this.numW * 2;
-    return this.sides(t, h_flex().size_full().bg(alpha(t.accent, "14")))
-      .child(div().id(`rv-x-${it.i}`).w(gutter).h_full().flex_none().flex().items_center().justify_center().bg(alpha(t.accent, "26"))
-        .text_color(t.accent).cursor_pointer().hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
+    const sel = this.selected(it);
+    return this.sides(t, h_flex().size_full().bg(alpha(t.accent, sel ? "33" : "14")))
+      .when(sel, (el) => el.border_1().border_color(this.caret))
+      .child(div().id(`rv-x-${it.i}`).w(gutter).h_full().flex_none().flex().items_center().justify_center().bg(sel ? this.caret : alpha(t.accent, "26"))
+        .text_color(sel ? this.caretText : t.accent).cursor_pointer().hover((s) => s.bg(t.accent).text_color(t.accent_foreground))
         .tooltip(`Show ${Math.min(STEP, it.hidden)} more lines`)
         .on_click((_e, cx) => { cx.stop_propagation(); this.expand(it.f, "tail", cx); })
         .child(svg(`${ICON}/unfold.svg`).size(14)))

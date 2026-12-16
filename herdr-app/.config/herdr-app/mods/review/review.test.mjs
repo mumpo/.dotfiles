@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseNumstat, parseNameStatus, parsePatch, pairRows, gapBefore, gapAfter, contextRows, fingerprint } from "./diff.js";
 import { formatComments } from "./format.js";
+import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, stops, walk } from "./cursor.js";
 
 test("numstat with renames and binaries", () => {
   const out = "3\t1\ta.js\0-\t-\timg.png\0" + "0\t0\t\0old/b.js\0new/b.js\0";
@@ -108,4 +109,85 @@ test("slices colored spans", async () => {
   const spans = [["const", "#c"], [" x = ", null], ["1", "#n"]];
   assert.deepEqual(sliceSpans(spans, 3, 8), [["st", "#c"], [" x ", null]]);
   assert.deepEqual(sliceSpans(spans, 10, 11), [["1", "#n"]]);
+});
+
+// Items as main.js builds them: per file a header, then rows (and folds).
+function page(files, split) {
+  const items = [];
+  files.forEach((f, fi) => {
+    items.push({ kind: "header", f: { path: f.path }, fi });
+    if (f.closed) return;
+    if (f.fold) items.push({ kind: "hunk", fi, hi: 0, hidden: 10 });
+    if (split) for (const p of pairRows(f.rows)) items.push({ kind: "pair", fi, l: p.l, r: p.r });
+    else for (const row of f.rows) items.push({ kind: "line", fi, row });
+    if (f.tail) items.push({ kind: "tail", fi, hidden: 5 });
+  });
+  items.forEach((it, i) => { it.i = i; });
+  return items;
+}
+
+const A = { path: "a.js", fold: true, tail: true, rows: [
+  { k: "ctx", o: 11, n: 11, text: "keep" },
+  { k: "del", o: 12, n: null, text: "gone" },
+  { k: "add", o: null, n: 12, text: "new one" },
+  { k: "add", o: null, n: 13, text: "new two" },
+] };
+const B = { path: "b.js", rows: [{ k: "add", o: null, n: 1, text: "\tx" }] };
+const C = { path: "c.js", closed: true };
+
+test("stops: lines, whole folds, a collapsed file's header", () => {
+  const files = stops(page([A, B, C], false));
+  assert.deepEqual(files[0].list.map((s) => s.key), ["fold:0", "n:11", "o:12", "n:12", "n:13", "fold:tail"]);
+  assert.deepEqual(files[2].list.map((s) => s.key), ["head"]);
+  assert.equal(firstChange(files[0]).key, "o:12");
+});
+
+test("split: j walks one side, skipping padding, folds included", () => {
+  const files = stops(page([A, B], true));
+  assert.deepEqual(walk(files[0], "old", true).map((s) => s.key), ["fold:0", "o:11", "o:12", "fold:tail"]);
+  assert.deepEqual(walk(files[0], "new", true).map((s) => s.key), ["fold:0", "n:11", "n:12", "n:13", "fold:tail"]);
+  // b.js has no old lines: the walk falls back to what's there.
+  assert.deepEqual(walk(files[1], "old", true).map((s) => s.key), ["n:1"]);
+});
+
+test("step crosses files both ways and stops at the ends", () => {
+  const files = stops(page([A, B, C], false));
+  const last = { fileIdx: 0, stop: files[0].list.at(-1) };
+  assert.equal(step(files, last, "new", false, 1).stop.key, "n:1");
+  const b = { fileIdx: 1, stop: files[1].list[0] };
+  assert.equal(step(files, b, "new", false, -1).stop.key, "fold:tail");
+  assert.equal(step(files, b, "new", false, 1).stop.key, "head");
+  assert.equal(step(files, { fileIdx: 0, stop: files[0].list[0] }, "new", false, -1), null);
+});
+
+test("otherSide: the same row's half, else the nearest line there", () => {
+  const files = stops(page([A], true));
+  const o12 = files[0].list.find((s) => s.key === "o:12");
+  assert.equal(otherSide(files[0], o12, "new").key, "n:12");
+  const n13 = files[0].list.find((s) => s.key === "n:13");
+  assert.equal(otherSide(files[0], n13, "old").key, "o:12");
+  assert.equal(otherSide(stops(page([B], true))[0], { i: 1 }, "old"), null);
+});
+
+test("resolve survives a split/unified switch", () => {
+  const split = stops(page([A], true));
+  const unified = stops(page([A], false));
+  const o11 = split[0].list.find((s) => s.key === "o:11");
+  assert.equal(resolve(unified, { path: "a.js", key: o11.key, i: o11.i }).stop.key, "n:11");
+  assert.equal(resolve(unified, { path: "gone.js", key: "n:1", i: 0 }).fileIdx, 0);
+});
+
+test("nearestAt picks the stop nearest a page offset", () => {
+  const files = stops(page([A, B], false));
+  const offsets = Array.from({ length: 20 }, (_, i) => i * 20);
+  assert.equal(nearestAt(files, "new", false, offsets, 9 * 20).stop.key, "n:1");
+});
+
+test("columns: clamped, and as nvim bytes", () => {
+  assert.equal(clampCol("abc", 10), 2);
+  assert.equal(clampCol("", 4), 0);
+  assert.equal(byteCol("\tx", 0), 0);
+  assert.equal(byteCol("\tx", 3), 0);
+  assert.equal(byteCol("\tx", 4), 1);
+  assert.equal(byteCol("é\tx", 4), 3);
 });
