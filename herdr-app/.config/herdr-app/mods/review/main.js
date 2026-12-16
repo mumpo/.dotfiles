@@ -146,6 +146,7 @@ export default class Review extends View {
     this.root = null;
     this.base = null;
     this.head = null; // null: the working tree
+    this.want = { base: p.base ?? null, head: p.head ?? null }; // revs asked for through props, checked in start()
     this.branch = null;
     this.error = null;
     this.loading = false;
@@ -272,6 +273,12 @@ export default class Review extends View {
       this.git = repository(this.root, this.on);
       this.key = `${this.on ?? ""}:${this.root}`;
       [this.base, this.branch] = await Promise.all([this.git.defaultBase(), this.git.current()]);
+      // Revs asked for through props (`review-open`); a bad one is reported and the default stays.
+      for (const which of ["base", "head"]) {
+        const rev = this.want[which];
+        if (!rev) continue;
+        try { await this.git.resolve(rev); this[which] = rev; } catch (e) { notify({ title: "Review", body: `${which} "${rev}": ${message(e)}`, level: "error" }); }
+      }
       this.publish();
       this.reload(cx);
       this.watch(cx);

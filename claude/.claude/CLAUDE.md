@@ -7,6 +7,7 @@
 - In JS/TS projects, use `yarn` instead of `npm`
 - Edit files with the Edit tool (Read the region first), not `python3`/`sed` heredocs through Bash; keep shell scripts for edits Edit can't do (mass rewrites)
 - Keep `git commit` and `git push` as separate, plain Bash calls: don't chain them with file edits or checks
+- To show me a diff in Herdr's Review tab, run `review-open [-C <dir>] [<base> [<head>]]` (base defaults to the default branch, head to the working tree)
 
 ## Tooling for shell interactions 
 Is it about finding FILES? use 'fd' 

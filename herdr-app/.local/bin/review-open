@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Open a Review tab in the running Herdr window, comparing two revisions.
+#   review-open [-C <dir>] [<base> [<head>]]
+# base: default is the repo's default branch; head: default is the working tree.
+set -euo pipefail
+
+dir=$PWD
+if [[ ${1:-} == -C ]]; then dir=${2:?-C needs a directory}; shift 2; fi
+base=${1:-}
+head=${2:-}
+
+root=$(git -C "$dir" rev-parse --show-toplevel) || { echo "review-open: $dir isn't a git repository" >&2; exit 1; }
+slot=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+
+props=$(jq -nc --arg cwd "$root" --arg slot "$slot" --arg base "$base" --arg head "$head" \
+  '{cwd: $cwd, slot: $slot} + (if $base != "" then {base: $base} else {} end) + (if $head != "" then {head: $head} else {} end)')
+
+exec herdr-app do tab.new --name "Review $slot" --mod review --props "$props"
