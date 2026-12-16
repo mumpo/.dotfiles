@@ -23,7 +23,7 @@ source install.sh
 
 ### Homebrew
 
-Mac packages are installed via Homebrew, and are defined in the `hombrew/Brewfile`. To install them, just run:
+Mac packages are installed via Homebrew, and are defined in the `Brewfile`. To install them, just run:
 
 ```bash
 brew bundle

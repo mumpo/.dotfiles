@@ -11,7 +11,7 @@ done
 echo "Installing dependencies with Homebrew..."
 
 # Install Brewfile dependencies
-brew bundle --file=homebrew/Brewfile
+brew bundle --file=Brewfile
 
 echo "Installing runtimes and global tools with mise..."
 mise install
@@ -41,5 +41,5 @@ herdr-app status >/dev/null 2>&1 && herdr-app do layout.switch --name github
 
 echo "Configuring macos variables..."
 
-./macos/macos.sh
+./macos.sh
 
