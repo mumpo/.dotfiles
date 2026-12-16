@@ -3,10 +3,21 @@ nvim/.config/nvim/lazy-lock.json
 # Secrets
 .env
 
-# Claude runtime state
-claude/.claude/backups/
-claude/.claude/cache/
-claude/.claude/ide/
+# Claude: ~/.claude points here, so ignore everything but the versioned config
+claude/.claude/*
+!claude/.claude/CLAUDE.md
+!claude/.claude/settings.json
+!claude/.claude/statusline.sh
+!claude/.claude/agents/
+!claude/.claude/skills/
+claude/.claude/skills/*
+!claude/.claude/skills/review-comments/
+
+# Claude Code worktrees created inside this repo
+/.claude/
+
+# Backups written by tools when they rewrite a config
+*.bak
 
 # OpenCode generated files and Herdr-managed integration
 opencode/.config/opencode/opencode.json.tui-migration.bak
