@@ -36,6 +36,7 @@ function harness() {
     spaces: () => [{ id: state.active, active: true, folder: "/repo", machine: null, tabs: [{ id: "tab" }] }], panes: () => [], agents: () => [],
     checking: () => state.checking, shared: key => state.store[key], setShared: (key, value) => { state.store[key] = value; },
     repository: () => api, exec() {}, nextCommand() {}, notify() {},
+    UsageMenu: class { start() {} strip() { return element(); } },
     openOverlay: spec => state.overlays.push(spec), run: (...args) => state.calls.push(args), theme: () => ({}), keys: () => [], hostWindow: () => ({ platform: "macos" }),
     window: { viewport_size: () => ({ width: 900, height: 700 }) },
   });

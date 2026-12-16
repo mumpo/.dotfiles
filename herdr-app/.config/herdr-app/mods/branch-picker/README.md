@@ -32,3 +32,16 @@ herdr-app check herdr-app/.config/herdr-app/mods/branch-picker
 
 The shortcut targets the footer's mounted copy (`branch-picker.toggle`), so
 other layouts need the same footer mod to use it.
+
+## Usage
+
+After the agent count, the footer shows Claude and Codex plan usage: the
+tightest limit per provider, tinted yellow at 80% and red at 90%. Click it
+for a roster (tightest first, with the time until that limit resets). Click
+a row to see every window, extra usage (Claude) or credits (Codex). The
+popover's ⟳ buttons refetch.
+
+`usage-claude.sh` reads Claude Code's OAuth login (Keychain on macOS) and
+`usage-codex.sh` reads `$CODEX_HOME/auth.json`. Both cache for 5 minutes in
+`$TMPDIR`, and `--force` skips the cache. Neither refreshes tokens. When a
+login has expired, the row asks you to run the CLI again.

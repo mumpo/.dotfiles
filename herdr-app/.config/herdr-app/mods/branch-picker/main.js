@@ -3,6 +3,7 @@ import { h_flex, v_flex, Popover, Input, InputState, ScrollHandle } from "gpui-b
 import { spaces, panes, agents, theme, run, window as hostWindow, keys, exec, nextCommand, shared, setShared, openOverlay, notify, checking } from "herdr";
 import { repository } from "./git.js";
 import { ordered, recentRefs, remember, trackingName, score } from "./model.js";
+import { UsageMenu } from "./usage-ui.js";
 
 const STORE = "branch-picker.repositories";
 // space id -> { kind: "pull" | "push", at } of a sync in flight; the spaces sidebar bounces its ↓/↑ count meanwhile.
@@ -62,6 +63,8 @@ export default class BranchPicker extends View {
     this.form = InputState.new({ placeholder: "Name or revision" });
     this.form.on("change", () => { this.error = ""; cx.notify(); });
     this.form.on("submit", (_e, cx) => this.confirm(cx));
+    this.usage = new UsageMenu();
+    if (!checking()) this.usage.start(cx);
     if (!checking()) cx.spawn(async () => {
       for (;;) {
         const command = await nextCommand();
@@ -459,6 +462,7 @@ export default class BranchPicker extends View {
         .content(this.picker()))
       .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
         .when(needs > 0, el => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`))))
+      .child(this.usage.strip(t))
       .child(div().flex_1())
       .child(div().id("palette").text_color(t.dim).cursor_pointer().on_click(() => run("mod.open", { name: "workspace-palette" })).child(hint));
   }
