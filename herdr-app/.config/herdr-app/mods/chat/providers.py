@@ -157,9 +157,16 @@ def catalog(agent, cwd):
 PLAN_NOTE = "Plan mode: investigate the project and propose a plan. Do not change any files."
 
 
+def shell_context(m):
+    text = f"<bash-input>{m['text']}</bash-input>\n<bash-stdout>{m.get('stdout', '')}</bash-stdout>" \
+           f"<bash-stderr>{m.get('stderr', '')}</bash-stderr>"
+    return text + (f"\n<bash-exit-code>{m['code']}</bash-exit-code>" if m.get("code") else "")
+
+
 def prompt(chat, native_fork=False, plan_note=False):
     message = chat["messages"][-2]
-    text = message["text"]
+    # A `!` run reaches the agent the way Claude Code passes it.
+    text = shell_context(message) if message["role"] == "shell" else message["text"]
     if plan_note:
         text += "\n\n" + PLAN_NOTE
     if message.get("files"):
@@ -167,9 +174,11 @@ def prompt(chat, native_fork=False, plan_note=False):
     if message.get("fileContents"):
         text += "\n\nAttached file contents:\n" + json.dumps(message["fileContents"], ensure_ascii=False)
     # A fork or edit starts a new native session at this exact message boundary.
-    if not chat["native"] and not native_fork and len(chat["messages"]) > 2:
-        context = [{k: v for k, v in m.items() if k in ("role", "text", "files", "fileContents", "images", "tools")}
-                   for m in chat["messages"][:-2]]
+    earlier = chat["messages"][:-2]
+    if not chat["native"] and not native_fork and earlier:
+        context = [{k: v for k, v in m.items() if k in ("role", "text", "files", "fileContents", "images", "tools",
+                                                        "stdout", "stderr", "code")}
+                   for m in earlier]
         text = "Conversation so far:\n" + json.dumps(context, ensure_ascii=False) + "\n\n" + text
     return text, message.get("images", [])
 

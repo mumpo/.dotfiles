@@ -42,6 +42,31 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("state")["id"], new["id"])
         self.assertEqual(self.call("sessions", scope="project", query="remember")[0]["id"], old["id"])
 
+    def test_shell_runs_in_the_interactive_shell_and_starts_a_turn(self):
+        zdot = self.root / "zdot"
+        zdot.mkdir()
+        (zdot / ".zshrc").write_text("echo rc-noise >&2\nalias greet='echo hi'\n")
+        real_popen = bridge.subprocess.Popen
+        def popen(args, **kw):
+            if args[1:2] == [bridge.__file__]:
+                return type("P", (), {"pid": os.getpid()})()
+            return real_popen(args, **kw)
+        with patch.dict(os.environ, {"SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}), \
+             patch("bridge.subprocess.Popen", side_effect=popen):
+            chat = self.call("shell", command="greet; echo oops >&2; exit 3", options={})
+            run = chat["messages"][-2]
+            self.assertEqual((run["role"], run["text"], run["stdout"], run["stderr"], run["code"]),
+                             ("shell", "greet; echo oops >&2; exit 3", "hi\n", "oops\n", 3))
+            self.assertEqual(chat["messages"][-1]["role"], "assistant")
+            self.assertIsNotNone(chat["job"])
+            text, _ = providers.prompt(chat)
+            self.assertEqual(text, "<bash-input>greet; echo oops >&2; exit 3</bash-input>\n"
+                                   "<bash-stdout>hi\n</bash-stdout><bash-stderr>oops\n</bash-stderr>\n"
+                                   "<bash-exit-code>3</bash-exit-code>")
+            # During a turn, a run waits in the queue like a message.
+            chat = self.call("shell", command="echo later", options={})
+        self.assertEqual([(m["role"], m["stdout"]) for m in chat["queue"]], [("shell", "later\n")])
+
     def test_resume_replaces_only_after_confirmation(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = os.getpid()

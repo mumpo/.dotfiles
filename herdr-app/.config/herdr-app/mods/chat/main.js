@@ -416,12 +416,12 @@ export default class Chat extends View {
     this.input.set_selected_range({start: next.length, end: next.length});
     this.input.focus();
   }
-  async call(action, payload = {}) {
+  async call(action, payload = {}, options = {}) {
     const liveTabs = ["sessions","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;
     // What this view already holds, so the bridge sends only what changed.
     const held = this.chat, known = held && {id: held.id, rev: held.rev, epoch: held.epoch, have: held.messages.length};
     const result = await exec("python3", ["-B", appHome() + "/mods/chat/bridge.py", action,
-      JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, known, ...payload})]);
+      JSON.stringify({slot:this.slot, cwd:this.cwd, tab:this.tab, liveTabs, known, ...payload})], options);
     if (result.code) throw new Error(result.stderr.trim() || action + " failed");
     const out = JSON.parse(result.stdout);
     if (out?.same) return held;
@@ -497,7 +497,7 @@ export default class Chat extends View {
     const value = this.input.value();
     const version = this.suggestionVersion = (this.suggestionVersion || 0) + 1;
     this.menu = null; this.matches = []; this.choice = 0;
-    const mention = value.match(/(?:^|\s)@([^\s]*)$/);
+    const mention = !value.startsWith("!") && value.match(/(?:^|\s)@([^\s]*)$/);
     if (mention) {
       const query = mention[1];
       cx.timer.after(140, cx => {
@@ -729,6 +729,16 @@ export default class Chat extends View {
     const value = this.input.value().trim();
     if (/^\/clear\s*$/.test(value)) return this.clear(cx);
     if (/^\/resume\s*$/.test(value)) return this.openSessions(cx);
+    if (value.startsWith("!")) {
+      const command = value.slice(1).trim();
+      if (!command) return;
+      this.task(cx, async () => {
+        this.chat = await this.call("shell", {command, agent:this.agent, options:{...this.options}}, {timeout: 130000});
+        this.input.set_value("");
+        this.followTail();
+      });
+      return;
+    }
     if (this.menu) {
       const choices = this.choices();
       if (choices.length) {
@@ -1124,6 +1134,27 @@ export default class Chat extends View {
       .on_click((_, cx) => this.closeDrawer(cx))
       .child(drawer);
   }
+  // A `!` command: the command, then its output, clipped until expanded.
+  shellRun(m, i) {
+    const t = theme(), key = "sh" + i, full = this.expanded[key];
+    const out = v_flex().gap(0);
+    const split = (text, color) => text ? text.replace(/\n$/, "").split("\n").map(l => [l, color]) : [];
+    const lines = [...split(m.stdout, t.foreground), ...split(m.stderr, t.blocked)];
+    const shown = full ? lines : lines.slice(0, OUTPUT_LINES);
+    for (const [l, color] of shown) out.child(div().min_h(18).text_color(color).child(l || " "));
+    const block = v_flex().id("shell-" + i).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface)
+      .px(14).py(10).gap(4).font_family(settings().font_family).text_size(13).overflow_hidden()
+      .child(h_flex().gap(8).items_center()
+        .child(div().text_color(t.ansi5).child("!"))
+        .child(div().flex_1().min_w(0).text_color(t.dim).child(m.text))
+        .when(Boolean(m.code), el => el.child(div().flex_none().text_color(t.blocked).child("exit " + m.code))));
+    if (lines.length) block.child(out);
+    if (lines.length > OUTPUT_LINES) block.child(div().id("shell-more-" + i).text_color(t.muted).cursor_pointer()
+      .hover(s => s.text_color(t.foreground))
+      .on_click((_, cx) => { this.expanded[key] = !full; cx.notify(); })
+      .child(full ? "Show less" : "Show all " + lines.length + " lines"));
+    return block;
+  }
   reply(m, i) {
     const t = theme();
     const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
@@ -1132,6 +1163,8 @@ export default class Chat extends View {
       for (const f of m.files || []) box.child(div().self_end().text_size(11).text_color(t.dim).child(f));
       for (const f of m.images || []) box.child(h_flex().self_end().gap(5).items_center().text_size(11).text_color(t.dim)
         .child(svg("mods/chat/image.svg").size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
+    } else if (m.role === "shell") {
+      box.child(this.shellRun(m, i));
     } else {
       const live = this.chat.job && i === this.chat.messages.length - 1;
       this.body(box, m, String(i), live, i);
@@ -1146,12 +1179,13 @@ export default class Chat extends View {
     const icon = (id, file, tip, fn) => div().id(id + i).p(4).rounded(6).cursor_pointer().text_color(t.dim)
       .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_, cx) => fn(cx)).child(svg("mods/chat/" + file).size(16));
-    const user = m.role === "user";
+    const user = m.role === "user", shell = m.role === "shell";
     const when = m.at ? new Date(m.at) : null;
     const row = h_flex().items_center().gap(4).opacity(this.hovered === i ? 1 : 0);
     if (user) row.self_end();
-    if (user || m.text) row.child(icon(user ? "copy-user-" : "copy-reply-", "copy.svg", user ? "Copy message" : "Copy reply", cx => cx.write_to_clipboard(m.text)));
-    row.child(icon("fork-", "fork.svg", "Fork from here", () => newTab(this.space, this.cwd, {id:this.chat.id, index:i})));
+    if (shell) row.child(icon("copy-shell-", "copy.svg", "Copy output", cx => cx.write_to_clipboard([m.stdout, m.stderr].filter(Boolean).join("\n"))));
+    else if (user || m.text) row.child(icon(user ? "copy-user-" : "copy-reply-", "copy.svg", user ? "Copy message" : "Copy reply", cx => cx.write_to_clipboard(m.text)));
+    if (!shell) row.child(icon("fork-", "fork.svg", "Fork from here", () => newTab(this.space, this.cwd, {id:this.chat.id, index:i})));
     if (when) row.child(div().id("when-" + i).px(4).text_size(12).text_color(t.dim)
       .tooltip(clock(when, true)).child(clock(when)));
     if (user && !this.chat.job) row.child(icon("rewind-", "rewind.svg", "Rewind to here", cx => {
@@ -1207,7 +1241,9 @@ export default class Chat extends View {
           .on_click((_, cx) => { this.followTail(); cx.notify(); })
           .child(svg("mods/chat/arrow-down.svg").size(14).flex_none())
           .child(div().child("New agent replies"))))));
-    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1().border_color(t.border).bg(t.background)
+    const shellMode = this.input.value().startsWith("!");
+    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1()
+      .border_color(shellMode ? t.ansi5 : t.border).bg(t.background)
       .when(this.composerFocused, el => el.shadow_sm()).when(!this.composerFocused, el => el.shadow_xs());
     // Menus and popovers float above the composer instead of pushing its content down.
     const floating = [], pops = {};
@@ -1444,6 +1480,8 @@ export default class Chat extends View {
     }));
     for (const group of [this.images,this.files]) group.forEach((s,i) =>
       composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
+    if (shellMode) composer.child(h_flex().gap(6).items_center().text_size(12).text_color(t.ansi5)
+      .child(svg("mods/chat/terminal.svg").size(13).flex_none()).child("Shell: runs here, then the agent sees the output"));
     composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
     // Subagents still running in the live turn (a background one has its launch result long before it finishes).
     const subagents = c?.job ? this.allAgents().filter(a => a.state === "running").length : 0;
