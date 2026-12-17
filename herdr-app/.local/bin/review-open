@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Open a Review tab in the running Herdr window, comparing two revisions.
 #   review-open [-C <dir>] [<base> [<head>]]
-# base: default is the repo's default branch; head: default is the working tree.
+# base: default is the repo's default branch (the current branch when on another branch with local changes); head: default is the working tree.
 set -euo pipefail
 
 dir=$PWD

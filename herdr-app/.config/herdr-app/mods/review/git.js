@@ -35,6 +35,11 @@ export function repository(cwd, on = null) {
       return "HEAD";
     },
 
+    // Uncommitted changes, untracked files included.
+    async dirty() {
+      return !!(await tryGit(["status", "--porcelain", "--untracked-files=normal"]));
+    },
+
     async current() {
       return await tryGit(["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? await tryGit(["rev-parse", "--short", "HEAD"]);
     },

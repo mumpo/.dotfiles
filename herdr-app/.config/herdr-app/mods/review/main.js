@@ -283,7 +283,15 @@ export default class Review extends View {
       this.root = await repository(this.cwd, this.on).root();
       this.git = repository(this.root, this.on);
       this.key = `${this.on ?? ""}:${this.root}`;
-      [this.base, this.branch] = await Promise.all([this.git.defaultBase(), this.git.current()]);
+      const [base, branch, dirty, onBranch] = await Promise.all([
+        this.git.defaultBase(), this.git.current(), this.git.dirty(),
+        this.git.git(["symbolic-ref", "--quiet", "HEAD"], [0, 1]).then((out) => !!out.trim()),
+      ]);
+      this.branch = branch;
+      // On a branch other than the default one, local changes are compared
+      // against the branch itself, not the default branch.
+      const isDefault = base === branch || base.endsWith(`/${branch}`);
+      this.base = dirty && onBranch && !isDefault ? branch : base;
       // Revs asked for through props (`review-open`); a bad one is reported and the default stays.
       for (const which of ["base", "head"]) {
         const rev = this.want[which];
