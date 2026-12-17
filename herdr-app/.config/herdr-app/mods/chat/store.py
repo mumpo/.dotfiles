@@ -59,6 +59,10 @@ def finish(chat):
 
 def stop(chat):
     chat.update(job=None, approval=None, queue=[])
+    # A `!` run stopped before it ended keeps the output it had, marked as stopped.
+    run = chat["messages"][-2] if len(chat["messages"]) > 1 else None
+    if run and run["role"] == "shell" and "code" not in run:
+        run.update(code=130, stopped=True)
     finish(chat)
     if chat["messages"]:
         chat["messages"][-1].pop("status", None)

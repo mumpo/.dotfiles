@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,12 @@ def worker(db, key, job):
     try:
         while alive():
             chat = read(db, key)
+            run = chat["messages"][-2]
+            if run["role"] == "shell" and "code" not in run:
+                # A `!` turn: the command runs first, its output shown as it comes, then the agent sees it.
+                show = lambda out: change(lambda c: c["messages"][-2].update(out))
+                show(run_shell(run["text"], chat["cwd"], alive, show))
+                chat = read(db, key)
             if chat["agent"] == "codex":
                 providers.codex(chat, update, alive, ask)
             else:
@@ -361,16 +368,17 @@ def attachments(message, cwd, names=None):
     message["files"] = [*message["files"], *vectors]
 
 
-SHELL_TIMEOUT = 120
 SHELL_OUTPUT = 30000
+SHELL_FLUSH = .3
 
 
 def tail(text):
     return text if len(text) <= SHELL_OUTPUT else "…" + text[-SHELL_OUTPUT:]
 
 
-def run_shell(command, cwd):
-    """A `!` command, run as the person's interactive shell would: rc files loaded, their startup noise dropped."""
+def run_shell(command, cwd, alive=lambda: True, progress=lambda out: None):
+    """A `!` command, run as the person's interactive shell would: rc files loaded, their startup noise dropped.
+    Its output goes to `progress` as it comes; a stopped turn (`alive()` false) ends it."""
     read_err, write_err = os.pipe()
     env = {**os.environ, "HERDR_SHELL_CMD": command}
     # The rc files talk to fd 2 (/dev/null); the command gets the real stderr back from the extra pipe.
@@ -379,20 +387,42 @@ def run_shell(command, cwd):
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             pass_fds=(write_err,), start_new_session=True)
     os.close(write_err)
-    with os.fdopen(read_err, "rb") as err:
-        chunks = []
-        drain = threading.Thread(target=lambda: chunks.append(err.read()), daemon=True)
-        drain.start()
-        try:
-            out, _ = proc.communicate(timeout=SHELL_TIMEOUT)
-            code = proc.returncode
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, 9)
-            out, _ = proc.communicate()
-            code = 124
-        drain.join(5)
-    decode = lambda b: b.decode("utf-8", "replace")
-    return dict(stdout=tail(decode(out)), stderr=tail(decode(b"".join(chunks))), code=code)
+    streams, lock = dict(stdout=bytearray(), stderr=bytearray()), threading.Lock()
+    def pump(pipe, buf):
+        with pipe:
+            for chunk in iter(lambda: pipe.read1(65536), b""):
+                with lock:
+                    buf += chunk
+                    del buf[:-4 * SHELL_OUTPUT]
+    pumps = [threading.Thread(target=pump, args=pair, daemon=True)
+             for pair in ((proc.stdout, streams["stdout"]), (os.fdopen(read_err, "rb"), streams["stderr"]))]
+    for p in pumps:
+        p.start()
+    def output():
+        with lock:
+            return {k: tail(v.decode("utf-8", "replace")) for k, v in streams.items()}
+    shown = None
+    try:
+        while proc.poll() is None:
+            if not alive():
+                raise InterruptedError()
+            time.sleep(SHELL_FLUSH)
+            if output() != shown:
+                shown = output()
+                progress(shown)
+    finally:
+        if proc.poll() is None:
+            # Stopped: the whole group goes, with a moment to clean up first.
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(2)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    # Background children can hold the pipes open: don't wait on them for long.
+    for p in pumps:
+        p.join(2)
+    return dict(output(), code=proc.returncode)
 
 
 def dispatch(db, action, p):
@@ -422,15 +452,15 @@ def dispatch(db, action, p):
         return sessions(db, cwd, p.get("scope", "project"), p.get("query", "").strip().lower(), p.get("liveTabs", ()))
     slot = p["slot"]
     if action == "shell":
-        # Outside the transaction: a slow command must not hold the database.
-        ran = run_shell(p["command"], cwd)
         with transaction(db):
             row = db.execute("SELECT chat FROM tabs WHERE slot=?", (slot,)).fetchone()
             if not row:
                 raise ValueError("This chat tab has closed.")
             chat = read(db, row[0])
             # Like Claude Code, the run goes to the agent as a turn of its own, so it can comment on it.
-            message = dict(role="shell", text=p["command"], files=[], images=[], at=int(time.time()*1000), **ran)
+            # The turn's worker runs it (no "code" yet): it can be watched, stopped and queued behind.
+            message = dict(role="shell", text=p["command"], files=[], images=[], at=int(time.time()*1000),
+                           stdout="", stderr="")
             if chat["job"]:
                 message["options"] = p["options"]
                 chat["queue"].append(message)
@@ -569,8 +599,9 @@ def shape(result, known):
             and isinstance(known.get("have"), int) and 0 < known["have"] <= len(messages))
     if fits and known.get("rev") == result.get("rev"):
         return {"same": True, "id": result["id"], "rev": result.get("rev")}
-    # Only the last message ever changes in place (the reply in flight); earlier ones are as the view has them.
-    start = known["have"] - 1 if fits else 0
+    # Only the last two messages ever change in place (a `!` run and the reply in flight); earlier ones are as
+    # the view has them.
+    start = max(0, known["have"] - 2) if fits else 0
     for message in messages[start:]:
         lighten(message)
     if not fits:

@@ -64,7 +64,8 @@ const BUILTIN_COMMANDS = {
 };
 
 const base = p => String(p || "").split("/").pop();
-const lineDiff = (old, new_) => [
+// The family without a weight in its name ("… Mono Light" → "… Mono"), so font_weight picks the face.
+const monoFamily = f => String(f || "").replace(/ (Thin|ExtraLight|Light|Regular|Medium|SemiBold|Bold|ExtraBold|Black)$/i, "");const lineDiff = (old, new_) => [
   ...(old ? old.split("\n").map(l => "-" + l) : []), ...(new_ ? new_.split("\n").map(l => "+" + l) : [])];
 const tally = lines => ({added:lines.filter(l => l[0] === "+" && !l.startsWith("+++")).length,
   removed:lines.filter(l => l[0] === "-" && !l.startsWith("---")).length});
@@ -733,7 +734,7 @@ export default class Chat extends View {
       const command = value.slice(1).trim();
       if (!command) return;
       this.task(cx, async () => {
-        this.chat = await this.call("shell", {command, agent:this.agent, options:{...this.options}}, {timeout: 130000});
+        this.chat = await this.call("shell", {command, agent:this.agent, options:{...this.options}});
         this.input.set_value("");
         this.followTail();
       });
@@ -833,7 +834,8 @@ export default class Chat extends View {
     const t = theme(), mono = settings().font_family, dim = t.dim;
     const icon = (file, size = 16) => svg("mods/chat/" + file).size(size).flex_none();
     const kindIcon = k => k === "command" ? "terminal.svg" : k === "edit" ? "pencil.svg" : k === "read" ? "eye.svg" : k === "agent" ? "robot.svg" : "tool.svg";
-    const tail = () => running ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900) : icon("check.svg", 14);
+    const tail = d => running ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
+      : d?.failed ? div().text_color(t.blocked).child(icon("circle-x.svg", 14)) : icon("check.svg", 14);
     const title = (d, inline) => {
       if (!d.label) return div().min_w(0).text_size(14).truncate().child(oneLine(d));
       const el = h_flex().gap(8).items_center().min_w(0).text_size(14)
@@ -848,8 +850,14 @@ export default class Chat extends View {
     };
     const oneLine = d => d.title.split("\n")[0] + (d.title.includes("\n") ? "…" : "");
     const detail = (d, k) => {
-      const block = (id, body) => div().id(id).w_full().rounded(10).border_1().border_color(t.border)
-        .bg(t.surface).px(14).py(10).font_family(mono).text_size(13).overflow_hidden().child(body);
+      // Regular weight whatever face the terminal font names; a copy button in the corner copies the whole text.
+      const block = (id, body, text) => div().id(id).relative().w_full().rounded(10).border_1().border_color(t.border)
+        .bg(t.chrome).pl(14).pr(40).py(10).font_family(monoFamily(mono)).font_weight(400).text_size(13)
+        .overflow_hidden().child(body)
+        .child(div().id("copy-" + id).absolute().top(6).right(6).p(4).rounded(6).cursor_pointer().text_color(dim)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Copy")
+          .on_click((_, cx) => { cx.stop_propagation(); cx.write_to_clipboard(text); })
+          .child(icon("copy.svg", 14)));
       const full = this.expanded["f" + k] && !d.lazy;
       const lines = d.output.split("\n");
       const long = lines.length > OUTPUT_LINES || Boolean(d.lazy);
@@ -858,11 +866,11 @@ export default class Chat extends View {
         const lines = v_flex().gap(0);
         for (const l of (d.diff || []).slice(0, 400)) lines.child(div().min_h(18)
           .text_color(l[0] === "+" ? t.ansi2 : l[0] === "-" ? t.ansi1 : t.dim).child(l || " "));
-        return body.child(block("diff-" + k, d.diff?.length ? lines : "No changes recorded"));
+        return body.child(block("diff-" + k, d.diff?.length ? lines : "No changes recorded", (d.diff || []).join("\n")));
       }
-      if (d.code) body.child(block("code-" + k, d.code));
+      if (d.code) body.child(block("code-" + k, d.code, d.code));
       if (d.output) {
-        body.child(block("out-" + k, long && !full ? lines.slice(0, OUTPUT_LINES).join("\n") : d.output));
+        body.child(block("out-" + k, long && !full ? lines.slice(0, OUTPUT_LINES).join("\n") : d.output, d.output));
         if (long) body.child(div().id("more-" + k).px(8).py(4).text_size(13).text_color(t.muted).cursor_pointer()
           .hover(s => s.text_color(t.foreground))
           .on_click((_, cx) => {
@@ -881,7 +889,7 @@ export default class Chat extends View {
         .on_click((_, cx) => { this.expanded[k] = !shown; cx.notify(); })
         .child(icon(kindIcon(d.kind)))
         .child(title(d))
-        .child(trailing());
+        .child(trailing(d));
     };
     const group = v_flex().gap(4).w_full();
     if (items.length === 1) {
@@ -937,9 +945,11 @@ export default class Chat extends View {
   // A reply's text with its actions where they happened: slice the text at each action's recorded
   // position and put consecutive actions into one group. `msg` (the message index) turns Agent calls
   // into subagent rows; without it (a subagent's own transcript) they are plain actions.
-  body(box, m, key, live, msg) {
+  // `lead`: the `!` run this reply answers, its first action (actions the reply starts with join it).
+  body(box, m, key, live, msg, lead) {
     const text = m.text || "", end = text.length;
     const groups = [], agentGroups = [];
+    if (lead) groups.push({pos:0, items:[lead], raw:lead.running ? [{}] : [], id:"sh"});
     const describe = (id, tool) => {
       const key = msg != null && tool.more ? this.chat.id + ":" + msg + ":" + id : null;
       const loaded = key && this.full[key];
@@ -1134,43 +1144,30 @@ export default class Chat extends View {
       .on_click((_, cx) => this.closeDrawer(cx))
       .child(drawer);
   }
-  // A `!` command: the command, then its output, clipped until expanded.
-  shellRun(m, i) {
-    const t = theme(), key = "sh" + i, full = this.expanded[key];
-    const out = v_flex().gap(0);
-    const split = (text, color) => text ? text.replace(/\n$/, "").split("\n").map(l => [l, color]) : [];
-    const lines = [...split(m.stdout, t.foreground), ...split(m.stderr, t.blocked)];
-    const shown = full ? lines : lines.slice(0, OUTPUT_LINES);
-    for (const [l, color] of shown) out.child(div().min_h(18).text_color(color).child(l || " "));
-    const block = v_flex().id("shell-" + i).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface)
-      .px(14).py(10).gap(4).font_family(settings().font_family).text_size(13).overflow_hidden()
-      .child(h_flex().gap(8).items_center()
-        .child(div().text_color(t.ansi5).child("!"))
-        .child(div().flex_1().min_w(0).text_color(t.dim).child(m.text))
-        .when(Boolean(m.code), el => el.child(div().flex_none().text_color(t.blocked).child("exit " + m.code))));
-    if (lines.length) block.child(out);
-    if (lines.length > OUTPUT_LINES) block.child(div().id("shell-more-" + i).text_color(t.muted).cursor_pointer()
-      .hover(s => s.text_color(t.foreground))
-      .on_click((_, cx) => { this.expanded[key] = !full; cx.notify(); })
-      .child(full ? "Show less" : "Show all " + lines.length + " lines"));
-    return block;
+  // A `!` run as one of the agent's own command actions; the reply after it shows it first.
+  shellAction(m) {
+    const status = m.stopped ? "Stopped" : m.code ? "Exit code " + m.code : "";
+    const output = [(m.stdout || "") + (m.stderr || ""), status].map(s => s.replace(/\n+$/, "")).filter(Boolean).join("\n");
+    return {kind:"command", title:m.text, code:m.text, output, failed:Boolean(m.code), running:!("code" in m)};
   }
   reply(m, i) {
     const t = theme();
     const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
-    if (m.role === "user") {
-      box.child(div().self_end().max_w(860).rounded(10).bg(t.hover).px(14).py(10).child(m.text));
+    if (m.role === "user" || m.role === "shell") {
+      // A `!` run shows as typed.
+      box.child(div().self_end().max_w(860).rounded(10).bg(t.hover).px(14).py(10).child(m.role === "shell" ? "!" + m.text : m.text));
       for (const f of m.files || []) box.child(div().self_end().text_size(11).text_color(t.dim).child(f));
       for (const f of m.images || []) box.child(h_flex().self_end().gap(5).items_center().text_size(11).text_color(t.dim)
         .child(svg("mods/chat/image.svg").size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
-    } else if (m.role === "shell") {
-      box.child(this.shellRun(m, i));
     } else {
       const live = this.chat.job && i === this.chat.messages.length - 1;
-      this.body(box, m, String(i), live, i);
+      const before = this.chat.messages[i - 1];
+      this.body(box, m, String(i), live, i, before?.role === "shell" ? this.shellAction(before) : null);
     }
     const running = m.role === "assistant" && this.chat.job && !this.chat.approval && i === this.chat.messages.length - 1;
-    if (running && (m.status || !m.text)) {
+    // While a `!` run is still going, its own row shows the progress.
+    const prev = this.chat.messages[i - 1];
+    if (running && (m.status || !m.text) && !(prev?.role === "shell" && !("code" in prev))) {
       box.child(h_flex().gap(8).items_center().text_size(13).text_color(t.dim)
         .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
         .child(div().child(m.status || "Waiting for " + nameOf(this.agent) + "…")));
@@ -1179,16 +1176,16 @@ export default class Chat extends View {
     const icon = (id, file, tip, fn) => div().id(id + i).p(4).rounded(6).cursor_pointer().text_color(t.dim)
       .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_, cx) => fn(cx)).child(svg("mods/chat/" + file).size(16));
-    const user = m.role === "user", shell = m.role === "shell";
+    const shell = m.role === "shell", user = m.role === "user" || shell;
     const when = m.at ? new Date(m.at) : null;
     const row = h_flex().items_center().gap(4).opacity(this.hovered === i ? 1 : 0);
     if (user) row.self_end();
-    if (shell) row.child(icon("copy-shell-", "copy.svg", "Copy output", cx => cx.write_to_clipboard([m.stdout, m.stderr].filter(Boolean).join("\n"))));
-    else if (user || m.text) row.child(icon(user ? "copy-user-" : "copy-reply-", "copy.svg", user ? "Copy message" : "Copy reply", cx => cx.write_to_clipboard(m.text)));
+    if (user || m.text) row.child(icon(user ? "copy-user-" : "copy-reply-", "copy.svg", user ? "Copy message" : "Copy reply",
+      cx => cx.write_to_clipboard(shell ? "!" + m.text : m.text)));
     if (!shell) row.child(icon("fork-", "fork.svg", "Fork from here", () => newTab(this.space, this.cwd, {id:this.chat.id, index:i})));
     if (when) row.child(div().id("when-" + i).px(4).text_size(12).text_color(t.dim)
       .tooltip(clock(when, true)).child(clock(when)));
-    if (user && !this.chat.job) row.child(icon("rewind-", "rewind.svg", "Rewind to here", cx => {
+    if (user && !shell && !this.chat.job) row.child(icon("rewind-", "rewind.svg", "Rewind to here", cx => {
       this.edit = i; this.files = [...(m.files || [])]; this.images = [...(m.images || [])];
       this.names = Object.fromEntries((m.images || []).map((p, n) => [p, m.imageNames?.[n] ?? "Pasted image"]));
       this.input.set_value(m.text); this.input.focus(); cx.notify();

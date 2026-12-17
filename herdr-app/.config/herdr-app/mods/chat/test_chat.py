@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -42,30 +43,43 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("state")["id"], new["id"])
         self.assertEqual(self.call("sessions", scope="project", query="remember")[0]["id"], old["id"])
 
-    def test_shell_runs_in_the_interactive_shell_and_starts_a_turn(self):
+    def test_shell_starts_a_turn_its_worker_runs(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            chat = self.call("shell", command="echo now", options={})
+            run = chat["messages"][-2]
+            # Not run yet: the call returns at once and the worker runs it.
+            self.assertEqual((run["role"], run["text"], "code" in run), ("shell", "echo now", False))
+            self.assertEqual(chat["messages"][-1]["role"], "assistant")
+            self.assertIsNotNone(chat["job"])
+            # During a turn, a run waits in the queue like a message.
+            chat = self.call("shell", command="echo later", options={})
+        self.assertEqual([(m["role"], m["text"]) for m in chat["queue"]], [("shell", "echo later")])
+        # Stopping keeps what the run printed and marks it stopped.
+        stopped = self.call("stop")["messages"][-2]
+        self.assertEqual((stopped["code"], stopped["stopped"]), (130, True))
+
+    def test_shell_runs_in_the_interactive_shell_and_streams(self):
         zdot = self.root / "zdot"
         zdot.mkdir()
         (zdot / ".zshrc").write_text("echo rc-noise >&2\nalias greet='echo hi'\n")
-        real_popen = bridge.subprocess.Popen
-        def popen(args, **kw):
-            if args[1:2] == [bridge.__file__]:
-                return type("P", (), {"pid": os.getpid()})()
-            return real_popen(args, **kw)
-        with patch.dict(os.environ, {"SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}), \
-             patch("bridge.subprocess.Popen", side_effect=popen):
-            chat = self.call("shell", command="greet; echo oops >&2; exit 3", options={})
-            run = chat["messages"][-2]
-            self.assertEqual((run["role"], run["text"], run["stdout"], run["stderr"], run["code"]),
-                             ("shell", "greet; echo oops >&2; exit 3", "hi\n", "oops\n", 3))
-            self.assertEqual(chat["messages"][-1]["role"], "assistant")
-            self.assertIsNotNone(chat["job"])
-            text, _ = providers.prompt(chat)
-            self.assertEqual(text, "<bash-input>greet; echo oops >&2; exit 3</bash-input>\n"
-                                   "<bash-stdout>hi\n</bash-stdout><bash-stderr>oops\n</bash-stderr>\n"
-                                   "<bash-exit-code>3</bash-exit-code>")
-            # During a turn, a run waits in the queue like a message.
-            chat = self.call("shell", command="echo later", options={})
-        self.assertEqual([(m["role"], m["stdout"]) for m in chat["queue"]], [("shell", "later\n")])
+        seen = []
+        with patch.dict(os.environ, {"SHELL": "/bin/zsh", "ZDOTDIR": str(zdot)}):
+            ran = bridge.run_shell("greet; sleep 1; echo oops >&2; exit 3", str(self.root), progress=seen.append)
+        self.assertEqual(ran, dict(stdout="hi\n", stderr="oops\n", code=3))
+        self.assertIn(dict(stdout="hi\n", stderr=""), seen)
+        message = dict(role="shell", text="greet; sleep 1; echo oops >&2; exit 3", **ran)
+        text, _ = providers.prompt(dict(native=None, messages=[message, {"role": "assistant", "text": ""}]))
+        self.assertEqual(text, "<bash-input>greet; sleep 1; echo oops >&2; exit 3</bash-input>\n"
+                               "<bash-stdout>hi\n</bash-stdout><bash-stderr>oops\n</bash-stderr>\n"
+                               "<bash-exit-code>3</bash-exit-code>")
+
+    def test_shell_ends_when_the_turn_stops(self):
+        ticks = iter([True, True, False])
+        start = time.monotonic()
+        with patch.dict(os.environ, {"SHELL": "/bin/sh"}), self.assertRaises(InterruptedError):
+            bridge.run_shell("sleep 30", str(self.root), alive=lambda: next(ticks))
+        self.assertLess(time.monotonic() - start, 5)
 
     def test_resume_replaces_only_after_confirmation(self):
         with patch("bridge.subprocess.Popen") as proc:
