@@ -279,6 +279,11 @@ export default class Chat extends View {
       if (!this.follow && !this.glideTask && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
       if (this.chat) this.syncPlaceholder();
+      // An open background command's output: every second while it runs, and once more after it ends.
+      if (this.drawer && this.output && ++this.outputTick % 3 === 0) {
+        const running = this.backgroundTools().has(this.drawer.id);
+        if (running || !this.outputDone) { if (!running) this.outputDone = true; this.loadOutput(cx); }
+      }
       if (!this.chat || this.busy || this.polling) return;
       const title = this.currentTitle();
       if (title && title !== this.observedTitle) {
@@ -1106,10 +1111,70 @@ export default class Chat extends View {
   }
   openDrawer(msg, id, cx) {
     this.drawer = {msg, id};
+    this.output = null; this.outputTick = 0; this.outputDone = false;
     this.drawerScroll.scroll_to_item(0);
     this.menu = null;
+    this.loadOutput(cx);
     cx.notify();
   }
+  // Tool ids of what the agent left running past its turn.
+  backgroundTools() {
+    return new Set((this.chat?.background || []).map(b => b.tool).filter(Boolean));
+  }
+  // The message holding a tool call, by its id; newest first.
+  toolRef(toolId) {
+    const msgs = this.chat?.messages || [];
+    for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].tools?.[toolId]) return {msg:i, id:toolId};
+    return null;
+  }
+  openTask(task, cx) {
+    const ref = task.tool && this.toolRef(task.tool);
+    if (ref) this.openDrawer(ref.msg, ref.id, cx);
+  }
+  // A background command's output so far, while its drawer is open.
+  loadOutput(cx) {
+    const d = this.drawer, tool = d && this.chat?.messages?.[d.msg]?.tools?.[d.id];
+    if (!tool || isAgentTool(tool) || this.outputLoading) return;
+    this.outputLoading = true;
+    cx.spawn(async cx => {
+      try {
+        const out = await this.call("output", {msg: d.msg, id: d.id});
+        if (this.drawer?.msg === d.msg && this.drawer?.id === d.id) {
+          // Follow the tail unless the user scrolled up to read.
+          const s = this.drawerScroll;
+          const atEnd = !this.output || s.offset().y + s.viewport_size().height >= s.content_size().height - 24;
+          const grew = out.size !== this.output?.size;
+          this.output = out;
+          if (atEnd && grew) s.scroll_to_item(1);
+        }
+      } catch (e) { this.error = String(e.message || e); }
+      this.outputLoading = false;
+      cx.notify();
+    });
+  }
+  backgroundIndicator(t, tasks) {
+    const n = tasks.length;
+    const trigger = h_flex().id("background-tasks").items_center().gap(6).flex_none().cursor_pointer()
+      .hover(s => s.text_color(t.foreground)).tooltip(n === 1 ? "Show background task" : "Show background tasks")
+      .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
+      .child(div().child(n + (n === 1 ? " background task" : " background tasks") + " running"));
+    if (n === 1) return trigger.on_click((_, cx) => this.openTask(tasks[0], cx));
+    const list = v_flex().id("background-list").font_family(FONT).w(320).max_h(320).overflow_y_scrollbar().p(6)
+      .rounded(10).border(1).border_color(t.border).bg(t.background);
+    tasks.forEach((b, i) => {
+      const ref = b.tool && this.toolRef(b.tool), tool = ref ? this.chat.messages[ref.msg].tools[b.tool] : null;
+      const agent = tool ? isAgentTool(tool) : b.type === "local_agent";
+      list.child(h_flex().id("background-pick-" + i).h(32).px(10).gap(8).rounded(6).items_center().text_size(13)
+        .text_color(t.foreground).when(Boolean(tool), el => el.cursor_pointer().hover(s => s.bg(t.hover))
+          .on_click((_, cx) => this.openTask(b, cx)))
+        .child(div().text_color(t.dim).child(svg("mods/chat/" + (agent ? "robot.svg" : "terminal.svg")).size(14).flex_none()))
+        .child(div().flex_1().min_w(0).truncate().child(b.description || tool?.input?.command || "Background task")));
+    });
+    return Popover.new("pop-background").open(this.menu === "background").anchor("bottom_right")
+      .on_open_change((open, cx) => { this.menu = open ? "background" : this.menu === "background" ? null : this.menu; cx.notify(); })
+      .trigger(trigger).content(list);
+  }
+  stopTask(task, cx) { this.task(cx, async () => { this.chat = await this.call("stop", {task}); }); }
   closeDrawer(cx) {
     this.drawer = null;
     this.input.focus();
@@ -1117,27 +1182,64 @@ export default class Chat extends View {
   }
   // Every subagent of the conversation, newest turn last, for the drawer's switcher and the composer count.
   allAgents() {
-    const c = this.chat, out = [];
+    const c = this.chat, out = [], bg = this.backgroundTools();
     (c?.messages || []).forEach((m, i) => {
       if (m.role !== "assistant") return;
       const live = Boolean(c.job) && i === c.messages.length - 1;
-      for (const [id, tool] of Object.entries(m.tools || {})) if (isAgentTool(tool)) out.push({msg:i, ...agentView(id, tool, live)});
+      for (const [id, tool] of Object.entries(m.tools || {}))
+        if (isAgentTool(tool)) out.push({msg:i, ...agentView(id, tool, live || bg.has(id))});
     });
     return out;
   }
-  // The bottom drawer: one subagent's status, prompt, transcript and result.
+  // The bottom drawer: one subagent's status, prompt, transcript and result, or a background command's output.
   drawerView(t) {
     const c = this.chat, {msg, id} = this.drawer;
-    const m = c?.messages?.[msg], tool = m?.tools?.[id];
+    const tool = c?.messages?.[msg]?.tools?.[id];
     if (!tool) return null;
+    const task = (c.background || []).find(b => b.tool === id);
+    return isAgentTool(tool) ? this.agentDrawer(t, msg, id, tool, task) : this.commandDrawer(t, id, tool, task);
+  }
+  // Status icon, title (with what follows it), a meta line, and Stop while it runs in the background.
+  drawerHeader(t, {state, title, extras = [], meta, task}) {
+    const statusIcon = state === "running"
+      ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
+      : svg("mods/chat/" + (state === "failed" || state === "stopped" ? "circle-x.svg" : "circle-check.svg")).size(16).flex_none()
+        .text_color(state === "done" ? "#2ea043" : state === "failed" ? t.ansi1 : t.dim);
+    return h_flex().px(20).py(12).gap(10).items_start().border_b(1).border_color(t.border)
+      .child(div().pt(4).child(statusIcon))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(h_flex().gap(8).items_center().min_w(0)
+          .child(div().min_w(0).truncate().text_size(16).font_semibold().child(title))
+          .children(extras))
+        .child(h_flex().gap(6).text_size(13).text_color(t.dim).child(div().child(meta))))
+      .when(Boolean(task), el => el.child(div().id("drawer-stop").h(26).px(10).gap(6).flex().items_center().rounded(6)
+        .border(1).border_color(t.border).cursor_pointer().text_size(12).text_color(t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Stop this background task")
+        .on_click((_, cx) => this.stopTask(task.id, cx))
+        .child(svg("mods/chat/stop.svg").size(12).flex_none()).child("Stop")))
+      .child(div().id("drawer-close").p(4).rounded(6).cursor_pointer().text_color(t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Close")
+        .on_click((_, cx) => this.closeDrawer(cx)).child(svg("mods/chat/close.svg").size(16)));
+  }
+  drawerFrame(t, header, ...body) {
+    const drawer = v_flex().id("agent-drawer").absolute().left(0).right(0).bottom(0).h("82%").font_family(FONT)
+      .bg(t.background).text_color(t.foreground).text_size(14).rounded_t(14).border_t(1).border_color(t.border).shadow_lg()
+      .on_click((_, cx) => cx.stop_propagation())
+      .child(header)
+      .child(div().id("agent-drawer-body").flex_1().min_h(0).px(24).overflow_y_scrollbar().track_scroll(this.drawerScroll)
+        .children(body));
+    return div().id("agent-backdrop").absolute().top(0).left(0).right(0).bottom(0).bg("#00000066")
+      .on_mouse_down("left", (_, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_, cx) => cx.stop_propagation())
+      .on_click((_, cx) => this.closeDrawer(cx))
+      .child(drawer);
+  }
+  agentDrawer(t, msg, id, tool, task) {
+    const c = this.chat;
     const live = Boolean(c.job) && msg === c.messages.length - 1;
-    const a = agentView(id, tool, live);
+    const a = agentView(id, tool, live || Boolean(task));
     const model = modelName(a.model || c.model);
     const others = this.allAgents();
-    const statusIcon = a.state === "running"
-      ? svg("mods/workspace-chrome/spinner.svg").size(14).flex_none().text_color(t.working).spin(900)
-      : svg("mods/chat/" + (a.state === "done" ? "circle-check.svg" : "circle-x.svg")).size(16).flex_none()
-        .text_color(a.state === "done" ? "#2ea043" : a.state === "failed" ? t.ansi1 : t.dim);
     const switcher = v_flex().id("agent-switcher").font_family(FONT).w(320).max_h(320).overflow_y_scrollbar().p(6)
       .rounded(10).border(1).border_color(t.border).bg(t.background);
     others.forEach((o, n) => switcher.child(h_flex().id("agent-pick-" + n).h(32).px(10).gap(8).rounded(6).items_center()
@@ -1146,25 +1248,18 @@ export default class Chat extends View {
       .child(div().text_color(t.dim).child(svg("mods/chat/robot.svg").size(14).flex_none()))
       .child(div().flex_1().min_w(0).truncate().child(o.title))
       .child(div().text_color(t.dim).child(this.agentMark(o.state)))));
-    const header = h_flex().px(20).py(12).gap(10).items_start().border_b(1).border_color(t.border)
-      .child(div().pt(4).child(statusIcon))
-      .child(v_flex().flex_1().min_w(0).gap(2)
-        .child(h_flex().gap(8).items_center().min_w(0)
-          .child(div().min_w(0).truncate().text_size(16).font_semibold().child(a.title))
-          .when(others.length > 1, el => el.child(Popover.new("pop-agent-switcher").open(this.menu === "agent-switcher").anchor("top_left")
-            .on_open_change((open, cx) => { this.menu = open ? "agent-switcher" : this.menu === "agent-switcher" ? null : this.menu; cx.notify(); })
-            .trigger(div().id("agent-switch").p(2).rounded(6).cursor_pointer().text_color(t.muted)
-              .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Other subagents")
-              .child(svg("mods/chat/chevron-down.svg").size(16)))
-            .content(switcher)))
-          .when(Boolean(a.type), el => el.child(div().flex_none().px(8).rounded(10).border(1).border_color(t.border)
-            .text_size(12).text_color(t.muted).child(human(a.type)))))
-        .child(h_flex().gap(6).text_size(13).text_color(t.dim)
-          .child(div().child([STATE_LABEL[a.state], a.elapsed != null ? duration(a.elapsed) : null, model || null,
-            a.tokens != null ? kilo(a.tokens) + " tokens" : null].filter(Boolean).join(" · ")))))
-      .child(div().id("drawer-close").p(4).rounded(6).cursor_pointer().text_color(t.muted)
-        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Close")
-        .on_click((_, cx) => this.closeDrawer(cx)).child(svg("mods/chat/close.svg").size(16)));
+    const extras = [];
+    if (others.length > 1) extras.push(Popover.new("pop-agent-switcher").open(this.menu === "agent-switcher").anchor("top_left")
+      .on_open_change((open, cx) => { this.menu = open ? "agent-switcher" : this.menu === "agent-switcher" ? null : this.menu; cx.notify(); })
+      .trigger(div().id("agent-switch").p(2).rounded(6).cursor_pointer().text_color(t.muted)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Other subagents")
+        .child(svg("mods/chat/chevron-down.svg").size(16)))
+      .content(switcher));
+    if (a.type) extras.push(div().flex_none().px(8).rounded(10).border(1).border_color(t.border)
+      .text_size(12).text_color(t.muted).child(human(a.type)));
+    const header = this.drawerHeader(t, {state: a.state, title: a.title, extras, task,
+      meta: [STATE_LABEL[a.state], a.elapsed != null ? duration(a.elapsed) : null, model || null,
+        a.tokens != null ? kilo(a.tokens) + " tokens" : null].filter(Boolean).join(" · ")});
     const content = v_flex().w_full().max_w(1080).self_center().gap(8).py(16);
     if (a.prompt) content.child(v_flex().w_full().mb(8).px(16).py(12).gap(4).rounded(12).border_1().border_color(t.border).bg(t.surface)
       .child(div().text_size(13).text_color(t.dim).child("Prompt"))
@@ -1177,17 +1272,33 @@ export default class Chat extends View {
       .child(div().text_size(13).text_color(t.dim).child("Result"))
       .child(TextView.markdown("agent-result-" + id, a.result.replace(/\n/g, "  \n")).font_family(FONT).raw_html(false).selectable(true)
         .on_link_click((url, cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); })));
-    const drawer = v_flex().id("agent-drawer").absolute().left(0).right(0).bottom(0).h("82%").font_family(FONT)
-      .bg(t.background).text_color(t.foreground).text_size(14).rounded_t(14).border_t(1).border_color(t.border).shadow_lg()
-      .on_click((_, cx) => cx.stop_propagation())
-      .child(header)
-      .child(div().id("agent-drawer-body").flex_1().min_h(0).px(24).overflow_y_scrollbar().track_scroll(this.drawerScroll)
-        .child(content));
-    return div().id("agent-backdrop").absolute().top(0).left(0).right(0).bottom(0).bg("#00000066")
-      .on_mouse_down("left", (_, cx) => cx.stop_propagation())
-      .on_scroll_wheel((_, cx) => cx.stop_propagation())
-      .on_click((_, cx) => this.closeDrawer(cx))
-      .child(drawer);
+    return this.drawerFrame(t, header, content);
+  }
+  // A command the agent left running: what it runs and the tail of its output file, kept fresh while it runs.
+  commandDrawer(t, id, tool, task) {
+    const input = tool.input || {}, command = String(input.command || "");
+    const out = this.output, mono = monoFamily(settings().font_family);
+    const header = this.drawerHeader(t, {state: task ? "running" : "finished", task,
+      title: input.description || command.split("\n")[0] || "Background command",
+      extras: [div().flex_none().px(8).rounded(10).border(1).border_color(t.border).text_size(12).text_color(t.muted)
+        .child("Background command")],
+      meta: [task ? "Running" : "Finished", out?.size ? kilo(out.size) + "B of output" : null].filter(Boolean).join(" · ")});
+    const block = (key, text, label) => v_flex().w_full().gap(4)
+      .child(div().text_size(13).text_color(t.dim).child(label))
+      .child(div().id("drawer-" + key).relative().w_full().rounded(10).border_1().border_color(t.border).bg(t.chrome)
+        .pl(14).pr(40).py(10).font_family(mono).font_weight(400).text_size(13).child(text)
+        .child(div().id("drawer-copy-" + key).absolute().top(6).right(6).p(4).rounded(6).cursor_pointer().text_color(t.dim)
+          .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Copy")
+          .on_click((_, cx) => { cx.stop_propagation(); cx.write_to_clipboard(text); })
+          .child(svg("mods/chat/copy.svg").size(14))));
+    const content = v_flex().w_full().max_w(1080).self_center().gap(16).pt(16);
+    if (command) content.child(block("command", command, "Command"));
+    const text = out?.text?.replace(/\n+$/, "");
+    if (text) content.child(block("output", (out.size > text.length ? "…\n" : "") + text, "Output"));
+    else content.child(div().text_size(13).text_color(t.dim)
+      .child(!out ? "Loading output…" : out.path ? "No output yet." : "This command's output file isn't known."));
+    // The last child, scrolled to so the drawer follows the output's tail.
+    return this.drawerFrame(t, header, content, div().h(16));
   }
   // A `!` run as one of the agent's own command actions; the reply after it shows it first.
   shellAction(m) {
@@ -1611,12 +1722,8 @@ export default class Chat extends View {
       .when(subagents > 0, el => el.child(h_flex().items_center().gap(6).flex_none()
         .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
         .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))))
-      // What the agent left running past its turn. With no turn running, a click ends it.
-      .when(Boolean(background) && !subagents, el => el.child(h_flex().id("background-tasks").items_center().gap(6).flex_none()
-        .when(!c.job, el => el.cursor_pointer().hover(s => s.text_color(t.foreground)).tooltip("Stop background tasks")
-          .on_click((_, cx) => this.stop(cx)))
-        .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
-        .child(div().child(background + (background === 1 ? " background task" : " background tasks") + " running"))));
+      // What the agent left running past its turn. A click opens it in the drawer; with several, pick one first.
+      .when(Boolean(background) && !subagents, el => el.child(this.backgroundIndicator(t, c.background)));
     root.child(h_flex().w_full().px(24).pb(14).justify_center()
       .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
     const drawer = this.drawer && this.drawerView(t);

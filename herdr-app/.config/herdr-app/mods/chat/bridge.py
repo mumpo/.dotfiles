@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -190,6 +191,13 @@ class Port:
             return asked
         return self.read().get("interrupt") and self.change(take)
 
+    def stopped_tasks(self):
+        """Background tasks the user stopped one by one since the last look, by task id."""
+        def take(c):
+            tasks, c["stopTasks"] = c.get("stopTasks") or [], []
+            return tasks
+        return self.change(take) if self.read().get("stopTasks") else []
+
     def idle(self, busy):
         """Whether the process has had nothing to do for long enough to go."""
         if busy or self.turn is not None or self.read()["approval"]:
@@ -289,7 +297,7 @@ def ensure_worker(chat):
     proc = subprocess.Popen([sys.executable,__file__,"worker",chat["id"],lease],
                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    chat.update(worker={"id":lease, "pid":proc.pid}, sent=None, interrupt=False, background=[])
+    chat.update(worker={"id":lease, "pid":proc.pid}, sent=None, interrupt=False, stopTasks=[], background=[])
     chat.pop("pid", None)
 
 
@@ -629,6 +637,10 @@ def dispatch(db, action, p):
             chat["title"] = p["title"]
             # Only a rename made in the tab bar comes this way: it stops the title following the agent's.
             chat["manualTitle"] = True
+        elif action == "stop" and p.get("task"):
+            # One background task, from its drawer: the turn (if any) goes on.
+            if chat.get("worker"):
+                chat["stopTasks"] = [*(chat.get("stopTasks") or []), p["task"]]
         elif action == "stop":
             # The turn ends here at once; a live agent process is asked to interrupt it, or, with no turn running,
             # to end the background tasks it left running.
@@ -671,6 +683,10 @@ def dispatch(db, action, p):
         elif action == "tool":
             tool = chat["messages"][p["msg"]]["tools"][p["id"]]
             return {field: tool.get(field) for field in LAZY_FIELDS}
+        elif action == "output":
+            # A background command's output so far: the tail of the file its launch result names.
+            tool = chat["messages"][p["msg"]]["tools"][p["id"]]
+            return background_output(tool)
         elif action == "state":
             if retitle(chat):
                 save(db, chat)
@@ -691,6 +707,35 @@ def dispatch(db, action, p):
 LAZY_FIELDS = ("content", "aggregatedOutput")
 LAZY_OUTPUT = 4000
 PREVIEW_LINES = 14
+OUTPUT_TAIL = 64000
+OUTPUT_FILE = re.compile(r"Output is being written to: (\S+?)\.?(?=\s|$)")
+
+
+def flat_text(value):
+    if isinstance(value, list):
+        return "\n".join(b if isinstance(b, str) else b["text"] if isinstance(b, dict) and isinstance(b.get("text"), str)
+                         else json.dumps(b) for b in value)
+    return value if isinstance(value, str) else ""
+
+
+def background_output(tool):
+    """{text, size, path} of a background command's output file; text is its last OUTPUT_TAIL bytes."""
+    found = OUTPUT_FILE.search(flat_text(tool.get("content")))
+    if not found:
+        return {"text": "", "size": 0, "path": None}
+    path = found.group(1)
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - OUTPUT_TAIL))
+            data = f.read()
+    except OSError:
+        return {"text": "", "size": 0, "path": path}
+    text = data.decode("utf-8", "replace")
+    # Cut mid-file: start at a whole line.
+    if size > OUTPUT_TAIL and "\n" in text:
+        text = text.split("\n", 1)[1]
+    return {"text": text, "size": size, "path": path}
 
 
 def lighten(message):
@@ -704,8 +749,7 @@ def lighten(message):
         for field in LAZY_FIELDS:
             value = tool.get(field)
             if isinstance(value, list):
-                value = "\n".join(b if isinstance(b, str) else b["text"] if isinstance(b, dict) and isinstance(b.get("text"), str)
-                                  else json.dumps(b) for b in value)
+                value = flat_text(value)
             if isinstance(value, str) and len(value) > LAZY_OUTPUT:
                 tool[field] = "\n".join(value.split("\n", PREVIEW_LINES)[:PREVIEW_LINES])[:LAZY_OUTPUT]
                 tool["more"] = len(value)

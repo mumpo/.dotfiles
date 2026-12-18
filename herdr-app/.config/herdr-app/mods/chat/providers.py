@@ -592,6 +592,9 @@ def claude_session(chat, port):
                     # A Stop with no turn running ends what the agent left running.
                     for task in background:
                         control({"subtype":"stop_task", "task_id":task})
+            for task in port.stopped_tasks():
+                if task in background:
+                    control({"subtype":"stop_task", "task_id":task})
             if not state["running"] and take() == "respawn":
                 return "respawn"
             return "idle" if port.idle(state["running"] or background) else None
@@ -624,7 +627,8 @@ def claude_session(chat, port):
             elif kind == "system" and event.get("subtype") == "task_started":
                 if event.get("is_backgrounded") and not event.get("owned_by_subagent"):
                     background[event["task_id"]] = dict(id=event["task_id"], type=event.get("task_type") or "",
-                                                       description=event.get("description") or "")
+                                                       description=event.get("description") or "",
+                                                       tool=event.get("tool_use_id"))
                     port.update("background", list(background.values()))
             elif kind == "system" and event.get("subtype") == "task_notification":
                 task = background.pop(event.get("task_id"), None)

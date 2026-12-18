@@ -25,10 +25,11 @@ def connect():
 
 def fresh(cwd, agent):
     # `job`: the turn in flight. `worker`: the process serving the chat across turns ({id, pid}), `sent`: the last
-    # turn it took. `interrupt`: a Stop for it to carry out. `background`: tasks the agent left running.
+    # turn it took. `interrupt`: a Stop for it to carry out; `stopTasks`: background tasks stopped one by one.
+    # `background`: tasks the agent left running.
     return dict(id=str(uuid.uuid4()), cwd=cwd, agent=agent, native=None, title="Chat",
                 messages=[], queue=[], job=None, approval=None, error="", options={},
-                worker=None, sent=None, interrupt=False, background=[], suggestion=None)
+                worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None)
 
 
 def save(db, chat):
@@ -74,4 +75,4 @@ def stop(chat):
 def release(chat):
     """Ends the turn and lets the chat's agent process go: its worker sees the lease gone and exits."""
     stop(chat)
-    chat.update(worker=None, sent=None, interrupt=False, background=[], suggestion=None)
+    chat.update(worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None)

@@ -43,6 +43,14 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("state")["id"], new["id"])
         self.assertEqual(self.call("sessions", scope="project", query="remember")[0]["id"], old["id"])
 
+    def test_stopping_one_background_task_keeps_the_turn(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            self.call("send", text="go", options={})
+        chat = self.call("stop", task="b1")
+        self.assertIsNotNone(chat["job"])
+        self.assertEqual((chat["stopTasks"], chat["interrupt"]), (["b1"], False))
+
     def test_shell_starts_a_turn_its_worker_runs(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = os.getpid()
@@ -433,7 +441,7 @@ class Protocol(unittest.TestCase):
                   {"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"},
                   running, {"type":"result","result":"it finished"}, idle]
         _, updates = self.run_claude(events)
-        self.assertIn(("background", [dict(id="b1", type="local_bash", description="sleep 20")]), updates)
+        self.assertIn(("background", [dict(id="b1", type="local_bash", description="sleep 20", tool=None)]), updates)
         self.assertEqual(self.chat["background"], [])
         self.assertEqual([(m["role"], m["text"]) for m in self.chat["messages"]],
                          [("user", "hello"), ("assistant", "waiting"),
@@ -451,6 +459,34 @@ class Protocol(unittest.TestCase):
         self.assertEqual(controls, [{"subtype":"interrupt"}, {"subtype":"stop_task", "task_id":"b1"}])
         # The stopped turn's late output and its error stay out of the chat.
         self.assertEqual((self.chat["messages"][-1]["text"], self.chat["error"]), ("", ""))
+
+    def test_stop_one_background_task_leaves_the_turn_and_the_others(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        tasks = [{"type":"system","subtype":"task_started","task_id":t,"tool_use_id":"T" + t,"is_backgrounded":True}
+                 for t in ("b1", "b2")]
+        def stop_b2(test):
+            with store.transaction(test.db):
+                chat = store.read(test.db, test.key)
+                chat["stopTasks"] = ["b2", "gone"]
+                store.save(test.db, chat)
+        sent, _ = self.run_claude([running, *tasks, stop_b2])
+        controls = [m["request"] for m in sent if m.get("type") == "control_request" and m.get("request_id") != "context"]
+        self.assertEqual(controls, [{"subtype":"stop_task", "task_id":"b2"}])
+        self.assertEqual(self.chat["stopTasks"], [])
+        self.assertEqual([b["tool"] for b in self.chat["background"]], ["Tb1", "Tb2"])
+        self.assertEqual(self.chat["job"], "j1")
+
+    def test_background_output_is_the_tail_of_its_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "b1.output")
+            Path(path).write_text("".join(f"line {n}\n" for n in range(20000)))
+            note = f"Command running in background with ID: b1. Output is being written to: {path}. You will be notified."
+            out = bridge.background_output({"content": [{"type":"text","text":note}]})
+            self.assertEqual(out["path"], path)
+            self.assertEqual(out["size"], os.path.getsize(path))
+            self.assertTrue(out["text"].startswith("line ") and out["text"].endswith("line 19999\n"))
+            self.assertLessEqual(len(out["text"]), bridge.OUTPUT_TAIL)
+        self.assertEqual(bridge.background_output({"content": "done"}), {"text":"", "size":0, "path":None})
 
     def test_options_change_live_and_effort_needs_a_new_process(self):
         running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
@@ -485,7 +521,7 @@ class Protocol(unittest.TestCase):
         with patch.object(bridge, "IDLE_LIMIT", 0):
             self.run_claude([running, task, idle, None, None])
             # A background task keeps the process up: the scripted events all ran.
-            self.assertEqual(self.chat["background"], [{"id":"b1", "type":"", "description":""}])
+            self.assertEqual(self.chat["background"], [{"id":"b1", "type":"", "description":"", "tool":None}])
             sent, _ = self.run_claude([running, idle, turn_of("never sent")])
         self.assertEqual(self.prompts(sent), ["hello"])
 
