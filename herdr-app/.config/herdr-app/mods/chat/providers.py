@@ -1,4 +1,5 @@
-"""Bidirectional transports for one agent turn. All policy decisions come from the agent or the user."""
+"""Agent sessions over bidirectional transports, one process per chat across turns. All policy decisions come from
+the agent or the user."""
 import base64
 import json
 import re
@@ -200,39 +201,101 @@ def answer_lists(answers):
     return {q: [str(v) for v in (a if isinstance(a, list) else [a]) if str(v)] for q, a in (answers or {}).items()}
 
 
-def codex(chat, update, alive, ask):
+# turn/start takes the sandbox as a policy object; thread/start as a mode name.
+CODEX_SANDBOX_POLICIES = {"read-only":"readOnly", "workspace-write":"workspaceWrite", "danger-full-access":"dangerFullAccess"}
+
+
+def codex_overrides(opts):
+    """Per-turn settings for turn/start; they stay for the turns after it."""
+    found = {}
+    if opts.get("model"):
+        found["model"] = opts["model"]
+    if opts.get("effort"):
+        found["effort"] = opts["effort"]
+    if opts.get("permission"):
+        sandbox, policy = CODEX_MODES.get(opts["permission"], (opts["permission"], "on-request"))
+        found.update(sandboxPolicy={"type":CODEX_SANDBOX_POLICIES.get(sandbox, sandbox)}, approvalPolicy=policy)
+    return found
+
+
+def codex_session(chat, port):
+    """One Codex app-server serving the chat across turns, each turn carrying the chat's current options. It ends
+    when the chat lets it go, when idle for long enough, or with "respawn" when an option goes back to the default
+    (a turn can't unset one)."""
     opts = chat["options"]
     previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
     checkpoint = previous.get("checkpoint") if not chat["native"] else None
-    plan = opts.get("permission") == "plan"
-    # Native plan mode needs a model for its settings; without one, plan is read-only plus a note in the prompt.
-    plan_model = (opts.get("model") or next(iter(models()), None)) if plan else None
-    text, images = prompt(chat, bool(checkpoint), plan and not plan_model)
-    content = [{"type":"text", "text":text, "text_elements":[]}]
-    content.extend({"type":"localImage", "path":path} for path in images)
-    name = text.split(maxsplit=1)[0].removeprefix("/") if text.startswith("/") else None
-    if name:
-        skill = native_commands("codex", chat["cwd"]).get(name)
-        if skill:
-            content.append({"type":"skill", "name":name, "path":skill})
+    applied = codex_overrides(opts)
+    state = dict(sid=None, turn=None, running=False, forked=bool(checkpoint), plan=None, plan_text="", last_text="")
+    requests = iter(range(10, 1 << 30))
+
     with transport(["codex", "app-server", "--stdio"], chat["cwd"]) as (send, incoming):
         def request(i, method, params):
             send(dict(id=i, method=method, params=params))
-        init = {"clientInfo":{"name":"herdr_chat","title":"Herdr Chat","version":"1"}}
-        if plan_model:
-            init["capabilities"] = {"experimentalApi":True}
-        request(1, "initialize", init)
-        sid = turn_id = None
-        plan_text = last_text = ""
+
+        # Native plan mode (collaborationMode) is an experimental field, and any turn may be a plan turn.
+        request(1, "initialize", {"clientInfo":{"name":"herdr_chat","title":"Herdr Chat","version":"1"},
+                                  "capabilities":{"experimentalApi":True}})
+
+        def begin(chat):
+            opts = chat["options"]
+            plan = opts.get("permission") == "plan"
+            # Native plan mode needs a model for its settings; without one, plan is read-only plus a note in the prompt.
+            plan_model = (opts.get("model") or next(iter(models()), None)) if plan else None
+            text, images = prompt(chat, state["forked"], plan and not plan_model)
+            state["forked"] = False
+            content = [{"type":"text", "text":text, "text_elements":[]}]
+            content.extend({"type":"localImage", "path":path} for path in images)
+            name = text.split(maxsplit=1)[0].removeprefix("/") if text.startswith("/") else None
+            if name:
+                skill = native_commands("codex", chat["cwd"]).get(name)
+                if skill:
+                    content.append({"type":"skill", "name":name, "path":skill})
+            overrides = codex_overrides(opts)
+            applied.clear()
+            applied.update(overrides)
+            params = dict(overrides, threadId=state["sid"], input=content)
+            if plan_model:
+                params["collaborationMode"] = {"mode":"plan", "settings":{
+                    "model":plan_model, "reasoning_effort":opts.get("effort"), "developer_instructions":None}}
+            state.update(running=True, turn=None, plan=(plan, plan_model), plan_text="", last_text="")
+            request(next(requests), "turn/start", params)
+
+        def housekeeping():
+            if port.interrupted() and state["running"] and state["turn"]:
+                request(4, "turn/interrupt", {"threadId":state["sid"], "turnId":state["turn"]})
+            if state["sid"] and not state["running"]:
+                chat = port.pending()
+                if chat:
+                    if set(applied) - set(codex_overrides(chat["options"])):
+                        return "respawn"
+                    chat = port.claim(chat)
+                    if chat:
+                        begin(chat)
+            return "idle" if port.idle(state["running"]) else None
+
         def cancel():
-            if sid and turn_id:
-                request(4, "turn/interrupt", {"threadId":sid,"turnId":turn_id})
-        for event in incoming(alive, cancel):
+            if state["sid"] and state["turn"]:
+                request(4, "turn/interrupt", {"threadId":state["sid"], "turnId":state["turn"]})
+
+        def turn_over(error=None):
+            state.update(running=False, turn=None)
+            if error:
+                port.update("error", error)
+            if port.turn is not None:
+                port.end_turn()
+            return housekeeping()
+
+        def handle(event):
             i, method, data = event.get("id"), event.get("method", ""), event.get("params", {})
             if i is not None and not method:
                 if "error" in event:
-                    raise RuntimeError(event["error"].get("message", "Codex request failed"))
-                if i == 1:
+                    message = event["error"].get("message", "Codex request failed")
+                    if i in (1, 2):
+                        raise RuntimeError(message)
+                    if i != 4 and state["running"]:
+                        return turn_over(message)
+                elif i == 1:
                     send({"method":"initialized"})
                     config = {"cwd":chat["cwd"]}
                     if opts.get("model"):
@@ -248,34 +311,28 @@ def codex(chat, update, alive, ask):
                         config.update(threadId=checkpoint["session"], lastTurnId=checkpoint["turn"])
                     request(2, method, config)
                 elif i == 2:
-                    sid = event["result"]["thread"]["id"]
-                    update("native", sid)
+                    state["sid"] = event["result"]["thread"]["id"]
+                    port.update("native", state["sid"])
                     if event["result"].get("model"):
-                        update("model", event["result"]["model"])
-                    params = {"threadId":sid, "input":content}
-                    if opts.get("effort"):
-                        params["effort"] = opts["effort"]
-                    if plan_model:
-                        params["collaborationMode"] = {"mode":"plan", "settings":{
-                            "model":plan_model, "reasoning_effort":opts.get("effort"), "developer_instructions":None}}
-                    request(3, "turn/start", params)
+                        port.update("model", event["result"]["model"])
+                    return housekeeping()
             elif i is not None:
                 if method in ("item/commandExecution/requestApproval", "item/fileChange/requestApproval"):
-                    answer = verdict(ask(method, data))
+                    answer = verdict(port.ask(method, data))
                     decision = ("acceptForSession" if answer["session"] else "accept") if answer["allow"] else "decline"
                     send({"id":i, "result":{"decision":decision}})
                 elif method in ("applyPatchApproval", "execCommandApproval"):
-                    answer = verdict(ask(method, data))
+                    answer = verdict(port.ask(method, data))
                     decision = ("approved_for_session" if answer["session"] else "approved") if answer["allow"] \
                         else {"denied":{"rejection":answer["message"] or "Declined in Herdr"}}
                     send({"id":i, "result":{"decision":decision}})
                 elif method == "item/permissions/requestApproval":
-                    answer = verdict(ask(method, data))
+                    answer = verdict(port.ask(method, data))
                     send({"id":i, "result":{"scope":"session" if answer["session"] else "turn",
                                             "permissions":data["permissions"] if answer["allow"] else {}}})
                 elif method == "item/tool/requestUserInput":
                     questions = [dict(q, multiSelect=False) for q in data.get("questions", [])]
-                    answer = verdict(ask("AskUserQuestion", {"questions":questions}))
+                    answer = verdict(port.ask("AskUserQuestion", {"questions":questions}))
                     given = answer_lists(answer["answers"]) if answer["allow"] else {}
                     send({"id":i, "result":{"answers":{q["id"]:{"answers":given.get(q["question"], [])} for q in questions}}})
                 else:
@@ -283,42 +340,48 @@ def codex(chat, update, alive, ask):
             elif method == "thread/tokenUsage/updated":
                 usage = data.get("tokenUsage", {})
                 if usage.get("modelContextWindow"):
-                    update("context", dict(used=usage["last"]["totalTokens"], max=usage["modelContextWindow"], categories=[]))
+                    port.update("context", dict(used=usage["last"]["totalTokens"], max=usage["modelContextWindow"], categories=[]))
             elif method == "turn/started":
-                turn_id = data["turn"]["id"]
+                state["turn"] = data["turn"]["id"]
             elif method == "item/agentMessage/delta":
-                update("delta", data["delta"])
+                port.update("delta", data["delta"])
             elif method in ("item/started", "item/completed"):
                 item = data["item"]
                 if item["type"] == "agentMessage":
                     if method == "item/started":
-                        update("paragraph", "")
+                        port.update("paragraph", "")
                     elif item.get("text"):
-                        last_text = item["text"]
-                        update("final_text", item["text"])
+                        state["last_text"] = item["text"]
+                        port.update("final_text", item["text"])
                 elif item["type"] == "plan":
                     if method == "item/completed":
-                        plan_text = item.get("text") or ""
+                        state["plan_text"] = item.get("text") or ""
                 elif item["type"] in ("commandExecution","fileChange","mcpToolCall","webSearch","dynamicToolCall"):
                     if method == "item/started":
                         label = item.get("command") or item["type"]
-                        update("status", "Running " + " ".join(str(label).split())[:80] + "…")
-                    update("tool", (item["id"], item))
+                        port.update("status", "Running " + " ".join(str(label).split())[:80] + "…")
+                    port.update("tool", (item["id"], item))
             elif method == "turn/completed":
                 turn = data["turn"]
-                update("checkpoint", turn["id"])
+                port.update("checkpoint", turn["id"])
                 if turn.get("error"):
-                    raise RuntimeError(turn["error"]["message"])
-                proposal = plan_text or (last_text if plan and not plan_model else "")
-                if plan and proposal.strip():
-                    answer = verdict(ask("ExitPlanMode", {"plan":proposal}))
+                    return turn_over(turn["error"]["message"])
+                plan, plan_model = state["plan"] or (False, None)
+                proposal = state["plan_text"] or (state["last_text"] if plan and not plan_model else "")
+                if plan and proposal.strip() and port.current():
+                    turn_opts = port.read()["options"]
+                    answer = verdict(port.ask("ExitPlanMode", {"plan":proposal}))
                     # The next turn goes through the queue: approving leaves plan mode, feedback stays in it.
                     if answer["allow"]:
-                        update("plan", proposal)
-                        update("enqueue", user_message("Go ahead with the plan.", dict(opts, permission=opts.get("prePlan") or "ask")))
+                        port.update("plan", proposal)
+                        port.update("enqueue", user_message("Go ahead with the plan.",
+                                                            dict(turn_opts, permission=turn_opts.get("prePlan") or "ask")))
                     elif answer["message"]:
-                        update("enqueue", user_message(answer["message"], dict(opts)))
-                return
+                        port.update("enqueue", user_message(answer["message"], dict(turn_opts)))
+                return turn_over()
+            return None
+
+        return serve(port, incoming, cancel, handle, housekeeping)
 
 
 def verdict(answer):
@@ -390,10 +453,11 @@ def title_brief(chat):
     return "\n".join("User: " + ask for ask in asks)
 
 
-def claude(chat, update, alive, ask, queued=lambda: False):
+def claude_args(chat):
+    """How to start Claude for this chat: its options, and the session to resume, or to fork at a checkpoint."""
     opts = chat["options"]
     args = ["claude", "-p", "--verbose", "--input-format","stream-json","--output-format","stream-json",
-            "--include-partial-messages", "--permission-prompt-tool", "stdio"]
+            "--include-partial-messages", "--permission-prompt-tool", "stdio", "--prompt-suggestions"]
     for key, flag in (("model","--model"), ("effort","--effort"), ("permission","--permission-mode")):
         if opts.get(key):
             args.extend([flag, CLAUDE_MODES.get(opts[key], opts[key]) if key == "permission" else opts[key]])
@@ -403,78 +467,172 @@ def claude(chat, update, alive, ask, queued=lambda: False):
         args.extend(["--resume", chat["native"]])
     elif checkpoint:
         args.extend(["--resume", checkpoint["session"], "--fork-session", "--resume-session-at", checkpoint["turn"]])
-    text, images = prompt(chat, bool(checkpoint))
-    content = [{"type":"text","text":text}]
-    for path in images:
-        content.append({"type":"image","source":{"type":"base64","media_type":mimetypes.guess_type(path)[0],
-                       "data":base64.b64encode(Path(path).read_bytes()).decode()}})
-    # session_state_changed (idle/running) is the CLI's own signal that the turn is over, background agents included.
-    with transport(args, chat["cwd"], {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"}) as (send, incoming):
-        send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
-              "session_id":chat["native"] or ""})
-        # Print mode never titles the session on its own: ask for a title from what the user said so far, on the
-        # first turn and every few after it, then set it with rename_session. That writes it to the transcript,
-        # where the bridge picks it up like a /rename.
-        turns = sum(1 for m in chat["messages"] if m.get("role") == "user")
-        titling = not chat.get("manualTitle") and (
-            (turns - 1) % TITLE_EVERY == 0 or not (chat["native"] and claude_title(chat["native"])))
-        if titling:
-            send({"type":"control_request", "request_id":"title",
-                  "request":{"subtype":"generate_session_title", "description":title_brief(chat)}})
-        # Set once the turn is over and only the title is awaited: when to stop waiting for it.
-        measured = None
-        # `result` ends a model turn, not the work: background agents keep running and report back as a follow-up
-        # turn on this same process. Killing it on the first `result` would stop them, so wait for them here.
-        background = set()
-        resulted = idle = False
-        states = False
-        def waiting():
-            update("status", "Waiting for %d background agent%s…" % (len(background), "" if len(background) == 1 else "s"))
-        def cancel():
-            send({"type":"control_request", "request_id":str(uuid.uuid4()), "request":{"subtype":"interrupt"}})
-        for event in incoming(alive, cancel, tick=True):
-            if event is None:
-                # Quiet: a message the user queued while we wait for background agents ends the wait.
-                if resulted and queued():
-                    return
-                if measured and time.monotonic() > measured:
-                    return
-                continue
+    return args, checkpoint
+
+
+# A guess at the next prompt is a short sentence; JSON (`{"suggestion":null}`) is a sampler saying it has none.
+SUGGESTION_LIMIT = 1000
+
+
+def suggestion_text(text):
+    text = text.strip() if isinstance(text, str) else ""
+    if not text or len(text) > SUGGESTION_LIMIT:
+        return None
+    if text[0] in "{[":
+        try:
+            json.loads(text)
+            return None
+        except ValueError:
+            pass
+    return text
+
+
+# How often a session looks for a new turn, a Stop or the idle limit while the agent is streaming.
+HOUSEKEEPING = .25
+
+
+def serve(port, incoming, cancel, handle, housekeeping):
+    """Runs a session: events go to `handle`, and between them (when quiet, or every HOUSEKEEPING seconds) the
+    session takes new turns and Stops. Returns "respawn", or None once idle for long enough."""
+    outcome = housekeeping()
+    if outcome:
+        return outcome if outcome == "respawn" else None
+    checked = time.monotonic()
+    for event in incoming(port.alive, cancel, tick=True):
+        if event is not None:
+            outcome = handle(event)
+            if outcome:
+                return outcome if outcome == "respawn" else None
+        if event is None or time.monotonic() - checked > HOUSEKEEPING:
+            checked = time.monotonic()
+            outcome = housekeeping()
+            if outcome:
+                return outcome if outcome == "respawn" else None
+    return None
+
+
+def claude_session(chat, port):
+    """One Claude process serving the chat across turns. It ends when the chat lets it go (the port raises), when
+    idle for long enough, or with "respawn" when a turn needs what the live process can't change (its effort)."""
+    args, checkpoint = claude_args(chat)
+    applied = {key: chat["options"].get(key) for key in ("model", "effort", "permission")}
+    cwd = chat["cwd"]
+    state = dict(running=False, states=False, forked=bool(checkpoint), note=None)
+    # Tasks the agent left running past its turn (background shells and agents), by task id.
+    background = {}
+
+    # session_state_changed (idle/running) is the CLI's own signal that a turn is over, or that it started one by
+    # itself (a background task reported back).
+    with transport(args, cwd, {"CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS":"1"}) as (send, incoming):
+        def control(request, request_id=None):
+            send({"type":"control_request", "request_id":request_id or str(uuid.uuid4()), "request":request})
+
+        def begin(chat):
+            opts = chat["options"]
+            if opts.get("model") != applied["model"]:
+                control({"subtype":"set_model", "model":opts.get("model") or "default"})
+            if opts.get("permission") != applied["permission"]:
+                mode = opts.get("permission") or claude_default_mode(cwd)
+                control({"subtype":"set_permission_mode", "mode":CLAUDE_MODES.get(mode, mode) if mode else "default"})
+            applied.update(model=opts.get("model"), permission=opts.get("permission"))
+            # The first turn of a fork starts the native session at the checkpoint, so it needs no context.
+            text, images = prompt(chat, state["forked"])
+            state["forked"] = False
+            content = [{"type":"text","text":text}]
+            for path in images:
+                content.append({"type":"image","source":{"type":"base64","media_type":mimetypes.guess_type(path)[0],
+                               "data":base64.b64encode(Path(path).read_bytes()).decode()}})
+            send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
+                  "session_id":chat["native"] or ""})
+            state["running"] = True
+            # Print mode never titles the session on its own: ask for a title from what the user said so far, on the
+            # first turn and every few after it, then set it with rename_session. That writes it to the transcript,
+            # where the bridge picks it up like a /rename.
+            turns = sum(1 for m in chat["messages"] if m.get("role") == "user")
+            if not chat.get("manualTitle") and (
+                    (turns - 1) % TITLE_EVERY == 0 or not (chat["native"] and claude_title(chat["native"]))):
+                control({"subtype":"generate_session_title", "description":title_brief(chat)}, "title")
+
+        def take():
+            """Gives the agent the chat's pending turn, if any; "respawn" when only a new process can take it."""
+            chat = port.pending()
+            if not chat:
+                return None
+            if chat["options"].get("effort") != applied["effort"]:
+                return "respawn"
+            chat = port.claim(chat)
+            if chat:
+                begin(chat)
+            return None
+
+        def housekeeping():
+            if port.interrupted():
+                if state["running"]:
+                    control({"subtype":"interrupt"})
+                else:
+                    # A Stop with no turn running ends what the agent left running.
+                    for task in background:
+                        control({"subtype":"stop_task", "task_id":task})
+            if not state["running"] and take() == "respawn":
+                return "respawn"
+            return "idle" if port.idle(state["running"] or background) else None
+
+        def turn_over():
+            state["running"] = False
+            if port.turn is not None:
+                port.end_turn()
+                # The context meter comes from the same process; its answer arrives whenever.
+                control({"subtype":"get_context_usage"}, "context")
+            return housekeeping()
+
+        def handle(event):
             kind = event["type"]
             parent = event.get("parent_tool_use_id")
             if parent and kind in ("assistant", "user", "stream_event"):
                 # A subagent's own conversation: it belongs to its Agent call, not to this reply.
                 if kind != "stream_event":
-                    update("subagent", (parent, kind, event.get("message", {}).get("model"),
-                                        event.get("message", {}).get("content", [])))
-                continue
+                    port.update("subagent", (parent, kind, event.get("message", {}).get("model"),
+                                             event.get("message", {}).get("content", [])))
+                return None
             if kind == "system" and event.get("subtype") in ("task_started", "task_progress", "task_notification") \
                     and event.get("tool_use_id") and not event.get("owned_by_subagent"):
-                update("agent", (event["tool_use_id"], agent_info(event)))
+                port.update("agent", (event["tool_use_id"], agent_info(event)))
             if kind == "system" and event.get("subtype") == "init":
-                update("native", event["session_id"])
-                update("commands", event.get("slash_commands", []))
+                port.update("native", event["session_id"])
+                port.update("commands", event.get("slash_commands", []))
                 if event.get("model"):
-                    update("model", event["model"])
+                    port.update("model", event["model"])
             elif kind == "system" and event.get("subtype") == "task_started":
                 if event.get("is_backgrounded") and not event.get("owned_by_subagent"):
-                    background.add(event["task_id"])
-                    if resulted:
-                        waiting()
+                    background[event["task_id"]] = dict(id=event["task_id"], type=event.get("task_type") or "",
+                                                       description=event.get("description") or "")
+                    port.update("background", list(background.values()))
             elif kind == "system" and event.get("subtype") == "task_notification":
-                background.discard(event.get("task_id"))
-                if resulted and background:
-                    waiting()
-                else:
-                    # A report triggers a follow-up turn on this process; the next `result` is the one that counts.
-                    resulted = False
+                task = background.pop(event.get("task_id"), None)
+                if task is not None:
+                    state["note"] = task["description"]
+                    port.update("background", list(background.values()))
             elif kind == "system" and event.get("subtype") == "session_state_changed":
-                states = True
-                idle = event.get("state") == "idle"
+                state["states"] = True
+                if event.get("state") == "idle":
+                    return turn_over()
+                if event.get("state") == "running" and port.turn is None:
+                    # The agent started a turn of its own: a message waiting to be sent goes with it, otherwise its
+                    # reply gets a note of why it started.
+                    state["running"] = True
+                    chat = port.pending()
+                    chat = chat and port.claim(chat)
+                    if chat:
+                        begin(chat)
+                    else:
+                        note = state["note"]
+                        port.spontaneous("Background task finished" + (": " + note if note else ""))
+                    state["note"] = None
             elif kind == "control_request":
                 req = event["request"]
+                leave_plan = False
                 if req["subtype"] == "can_use_tool":
-                    answer = verdict(ask(req["tool_name"], req["input"]))
+                    answer = verdict(port.ask(req["tool_name"], req["input"]))
                     if answer["allow"]:
                         updated = answer["updatedInput"] or req["input"]
                         if req["tool_name"] == "AskUserQuestion":
@@ -493,81 +651,74 @@ def claude(chat, update, alive, ask, queued=lambda: False):
                 else:
                     response = {"subtype":"error","error":"Unsupported control request"}
                 send({"type":"control_response","response":dict(response,request_id=event["request_id"])})
-                if req["subtype"] == "can_use_tool" and leave_plan:
+                if leave_plan:
                     # Approving the plan returns to the mode in use before it, for this turn and the next ones.
-                    back = opts.get("prePlan") or "ask"
-                    send({"type":"control_request", "request_id":str(uuid.uuid4()),
-                          "request":{"subtype":"set_permission_mode", "mode":CLAUDE_MODES.get(back, back)}})
-                    update("permission", back)
-                    update("plan", req["input"].get("plan", ""))
+                    back = port.read()["options"].get("prePlan") or "ask"
+                    control({"subtype":"set_permission_mode", "mode":CLAUDE_MODES.get(back, back)})
+                    applied["permission"] = back
+                    port.update("permission", back)
+                    port.update("plan", req["input"].get("plan", ""))
             elif kind == "stream_event":
                 part = event["event"]
                 if part["type"] == "message_start":
-                    update("paragraph", "")
+                    port.update("paragraph", "")
                 elif part["type"] == "content_block_start":
                     block = part.get("content_block", {})
                     if block.get("type") == "thinking":
-                        update("status", "Thinking…")
+                        port.update("status", "Thinking…")
                     elif block.get("type") == "tool_use":
-                        update("status", "Running " + block.get("name", "tool") + "…")
+                        port.update("status", "Running " + block.get("name", "tool") + "…")
                 elif part["type"] == "content_block_delta" and part["delta"]["type"] == "text_delta":
-                    update("delta", part["delta"]["text"])
+                    port.update("delta", part["delta"]["text"])
             elif kind in ("assistant","user"):
                 if kind == "assistant" and event.get("uuid"):
-                    update("checkpoint", event["uuid"])
+                    port.update("checkpoint", event["uuid"])
                 blocks = event.get("message",{}).get("content",[])
                 if isinstance(blocks, list):
                     full = "".join(b.get("text","") for b in blocks if b.get("type") == "text")
                     if kind == "assistant" and full:
-                        update("final_text", full)
+                        port.update("final_text", full)
                     for b in blocks:
                         if kind == "assistant" and b.get("type") == "tool_use":
                             args_in = b.get("input") or {}
                             detail = args_in.get("description") or args_in.get("command") or args_in.get("file_path") or args_in.get("pattern") or ""
-                            update("status", (b.get("name", "tool") + (": " + " ".join(str(detail).split())[:80] if detail else "")) + "…")
+                            port.update("status", (b.get("name", "tool") + (": " + " ".join(str(detail).split())[:80] if detail else "")) + "…")
                             # Entering an existing worktree by path names the folder in the call itself; the result
                             # text varies (and is a refusal when the session is already there).
                             if b.get("name") == "EnterWorktree" and isinstance(args_in.get("path"), str):
-                                entered = folder_of(chat["cwd"], args_in["path"])
+                                entered = folder_of(cwd, args_in["path"])
                                 if entered:
-                                    update("cwd", entered)
+                                    port.update("cwd", entered)
                         if kind == "user" and b.get("type") == "tool_result":
-                            moved = folder_of(chat["cwd"], worktree_cwd(b.get("content")))
+                            moved = folder_of(cwd, worktree_cwd(b.get("content")))
                             if moved:
-                                update("cwd", moved)
+                                port.update("cwd", moved)
                         if b.get("type") in ("tool_use","tool_result"):
-                            update("tool", (b.get("id") or b["tool_use_id"], b))
+                            port.update("tool", (b.get("id") or b["tool_use_id"], b))
             elif kind == "result":
                 if event.get("is_error"):
-                    raise RuntimeError(event.get("result") or str(event.get("errors", "Claude failed")))
-                if event.get("result"):
-                    update("final_text", event["result"])
-                resulted = True
-                if background:
-                    waiting()
+                    port.update("error", event.get("result") or str(event.get("errors", "Claude failed")))
+                elif event.get("result"):
+                    port.update("final_text", event["result"])
+                # Without the CLI's session states, a turn is over at its result once no background work is left.
+                if not state["states"] and not background:
+                    return turn_over()
+            elif kind == "prompt_suggestion":
+                # The CLI's guess at the next prompt, made after a turn; stale once another one started.
+                text = suggestion_text(event.get("suggestion"))
+                if text and not state["running"] and port.turn is None:
+                    port.update("suggestion", text)
             elif kind == "control_response" and event["response"].get("request_id") == "context":
                 reply = event["response"]
                 if reply.get("subtype") == "success":
                     usage = reply["response"]
-                    update("context", dict(used=usage["totalTokens"], max=usage["maxTokens"],
-                                           categories=[dict(name=c["name"], tokens=c["tokens"], kind=c["kind"]) for c in usage["categories"]]))
-                # The title is written once the CLI has it: don't end the process before that.
-                if not titling:
-                    return
-                measured = time.monotonic() + 10
-            elif kind == "control_response" and event["response"].get("request_id") in ("title", "rename"):
+                    port.update("context", dict(used=usage["totalTokens"], max=usage["maxTokens"],
+                                                categories=[dict(name=c["name"], tokens=c["tokens"], kind=c["kind"]) for c in usage["categories"]]))
+            elif kind == "control_response" and event["response"].get("request_id") == "title":
                 reply = event["response"]
-                title = reply["request_id"] == "title" and reply.get("subtype") == "success" \
-                    and (reply.get("response") or {}).get("title")
+                title = reply.get("subtype") == "success" and (reply.get("response") or {}).get("title")
                 if title:
-                    send({"type":"control_request", "request_id":"rename",
-                          "request":{"subtype":"rename_session", "title":title, "source":"host"}})
-                else:
-                    titling = False
-                    if measured:
-                        return
-            # Over once the CLI says idle (it knows about its background agents); without that signal, once none are left.
-            if resulted and (idle if states else not background):
-                # The context meter comes from the same process; wait for its answer, then finish.
-                resulted = False
-                send({"type":"control_request", "request_id":"context", "request":{"subtype":"get_context_usage"}})
+                    control({"subtype":"rename_session", "title":title, "source":"host"}, "rename")
+            return None
+
+        return serve(port, incoming, lambda: control({"subtype":"interrupt"}), handle, housekeeping)

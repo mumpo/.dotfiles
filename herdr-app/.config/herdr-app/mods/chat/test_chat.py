@@ -160,6 +160,35 @@ class Sessions(unittest.TestCase):
             self.call("close")
             self.assertEqual(len(self.call("sessions", scope="project", query="needle")),1)
 
+    def test_live_worker_takes_the_next_turn_and_edits_restart_it(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            first = self.call("send", text="one", options={})
+            lease = first["worker"]["id"]
+            # The turn ends, the process stays.
+            with store.transaction(self.db):
+                chat = store.read(self.db, first["id"])
+                store.stop(chat)
+                store.save(self.db, chat)
+            second = self.call("send", text="two", options={})
+            self.assertEqual((proc.call_count, second["worker"]["id"]), (1, lease))
+            stopped = self.call("stop")
+            self.assertTrue(stopped["interrupt"])
+            edited = self.call("send", text="one again", edit=0, options={})
+        self.assertEqual(proc.call_count, 2)
+        self.assertNotEqual(edited["worker"]["id"], lease)
+        self.assertEqual(self.call("close"), None)
+        self.assertIsNone(store.read(self.db, first["id"])["worker"])
+
+    def test_a_worker_that_died_lets_the_chat_go(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = 2 ** 22 + 7
+            self.call("send", text="one", options={})
+        with patch.object(bridge, "running", lambda pid: False):
+            chat = self.call("state")
+        self.assertEqual((chat["worker"], chat["job"]), (None, None))
+        self.assertEqual(chat["error"], "The agent process ended unexpectedly.")
+
     def test_approve_action_keeps_answers(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = os.getpid()
@@ -178,23 +207,83 @@ def untitled(sent):
     return [m for m in sent if m.get("request_id") != "title"]
 
 
+def turn_of(text, options=None):
+    """A step in a scripted session: the user sends `text` (queued when a turn is running)."""
+    def send(test):
+        with store.transaction(test.db):
+            chat = store.read(test.db, test.key)
+            message = {"role":"user", "text":text}
+            chosen = chat["options"] if options is None else options
+            if chat["job"]:
+                message["options"] = chosen
+                chat["queue"].append(message)
+            else:
+                bridge.start_turn(chat, message, chosen)
+            store.save(test.db, chat)
+    return send
+
+
+def stop_pressed(test):
+    with store.transaction(test.db):
+        chat = store.read(test.db, test.key)
+        store.stop(chat)
+        chat["interrupt"] = True
+        store.save(test.db, chat)
+
+
 class Protocol(unittest.TestCase):
-    def simulate(self, agent, events, allow, options=None, model_list=None):
-        sent, updates, requests = [], [], []
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        mock = patch.object(store, "ROOT", Path(tmp.name) / "data")
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.db = store.connect()
+        self.addCleanup(self.db.close)
+
+    def session(self, agent, events, allow=True, options=None, model_list=None, chat=None, text="hello"):
+        """Runs one agent session over scripted events (a callable is a step: it acts on the chat, then the session
+        sees a quiet tick). Returns what was sent to the agent and the updates it made, applied or not."""
+        sent, updates, requests, spawns = [], [], [], []
+        if chat is None:
+            chat = store.fresh("/tmp", agent)
+            chat["options"] = options or {}
+            bridge.append_turn(chat, {"role":"user","text":text})
+            chat["job"] = "j1"
+        chat.update(worker={"id":"lease", "pid":os.getpid()})
+        self.key = chat["id"]
+        with store.transaction(self.db):
+            store.save(self.db, chat)
+        def incoming(alive, cancel=None, tick=False):
+            for event in events:
+                if callable(event):
+                    event(self)
+                    yield None
+                else:
+                    yield event
         @contextmanager
         def transport(args, cwd, env=None):
-            yield sent.append, lambda alive, cancel=None, tick=False: iter(events)
+            spawns.append(args)
+            yield sent.append, incoming
+        port = bridge.Port(self.db, chat["id"], "lease")
+        apply = port.update
+        port.update = lambda kind, value: (updates.append((kind, value)), apply(kind, value))
         def approve(name, details):
             requests.append((name, details))
             return allow
-        chat = store.fresh("/tmp", agent)
-        chat["options"] = options or {}
-        bridge.append_turn(chat, {"role":"user","text":"hello"})
-        with patch.object(providers, "transport", transport), patch.object(providers, "models", lambda: model_list or {}):
-            getattr(providers,agent)(chat, lambda k,v: updates.append((k,v)), lambda:True, approve)
-        self.requests = requests
-        self.assertEqual(len(requests),1)
-        return sent,updates
+        port.ask = approve
+        with patch.object(providers, "transport", transport), patch.object(providers, "models", lambda: model_list or {}), \
+                patch.object(bridge.subprocess, "Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            self.outcome = getattr(providers, agent + "_session")(store.read(self.db, chat["id"]), port)
+        self.requests, self.spawns = requests, spawns
+        self.chat = store.read(self.db, chat["id"])
+        return sent, updates
+
+    def simulate(self, agent, events, allow, options=None, model_list=None):
+        sent, updates = self.session(agent, events, allow, options, model_list)
+        self.assertEqual(len(self.requests), 1)
+        return sent, updates
 
     def test_claude_denial_and_stream(self):
         events = [{"type":"system","subtype":"init","session_id":"c","slash_commands":["help"]},
@@ -210,12 +299,12 @@ class Protocol(unittest.TestCase):
         self.assertIn(("delta","hello"), updates)
         self.assertIn(("native","c"),updates)
 
-    def test_claude_titles_the_session_and_waits_for_it(self):
+    def test_claude_titles_the_session(self):
         events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":"Write","input":{}}},
+                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"before"}}},
                   {"type":"result","result":"ok"},
                   {"type":"control_response","response":{"subtype":"error","request_id":"context"}},
                   {"type":"control_response","response":{"subtype":"success","request_id":"title","response":{"title":"T"}}},
-                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"before"}}},
                   {"type":"control_response","response":{"subtype":"success","request_id":"rename"}},
                   {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}}]
         sent, updates = self.simulate("claude", events, False)
@@ -223,8 +312,8 @@ class Protocol(unittest.TestCase):
         self.assertEqual((title["subtype"], title["description"]), ("generate_session_title", "User: hello"))
         rename = [m for m in sent if m.get("request_id") == "rename"][0]["request"]
         self.assertEqual((rename["subtype"], rename["title"]), ("rename_session", "T"))
-        self.assertIn(("delta","before"), updates)
-        self.assertNotIn(("delta","late"), updates)
+        # Output after the turn ended doesn't land in its reply.
+        self.assertEqual(self.chat["messages"][-1]["text"], "ok")
 
     def test_title_is_refreshed_every_few_turns(self):
         def due(turns):
@@ -232,12 +321,9 @@ class Protocol(unittest.TestCase):
             chat["native"] = "s"
             for n in range(turns):
                 bridge.append_turn(chat, {"role":"user","text":"ask %d" % n})
-            sent = []
-            @contextmanager
-            def transport(args, cwd, env=None):
-                yield sent.append, lambda alive, cancel=None, tick=False: iter([])
-            with patch.object(providers, "transport", transport), patch.object(providers, "claude_title", lambda s: "Old"):
-                providers.claude(chat, lambda k, v: None, lambda: True, None)
+            chat["job"] = "j"
+            with patch.object(providers, "claude_title", lambda s: "Old"):
+                sent, _ = self.session("claude", [], chat=chat)
             return [m["request"]["description"] for m in sent if m.get("request_id") == "title"]
         self.assertEqual([bool(due(n)) for n in range(1, 10)], [True, False, False, False, True, False, False, False, True])
         self.assertEqual(due(5)[0].splitlines(), ["User: ask %d" % n for n in range(5)])
@@ -277,6 +363,22 @@ class Protocol(unittest.TestCase):
         sent, updates = self.simulate("claude", events, True)
         self.assertFalse([u for u in updates if u[0] == "cwd"])
 
+    def test_codex_serves_every_turn_from_one_app_server(self):
+        done = lambda t: {"method":"turn/completed","params":{"turn":{"id":t}}}
+        events = [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}},
+                  {"method":"turn/started","params":{"turn":{"id":"t1"}}}, done("t1"),
+                  turn_of("two", {"model":"m2", "permission":"full", "effort":"high"}), done("t2")]
+        sent, _ = self.session("codex", events, options={"model":"m1"})
+        starts = [m["params"] for m in sent if m.get("method") == "turn/start"]
+        self.assertEqual(len(self.spawns), 1)
+        self.assertEqual([s["input"][0]["text"] for s in starts], ["hello", "two"])
+        self.assertEqual((starts[0]["model"], starts[1]["model"], starts[1]["effort"]), ("m1", "m2", "high"))
+        self.assertEqual((starts[1]["sandboxPolicy"], starts[1]["approvalPolicy"]), ({"type":"dangerFullAccess"}, "never"))
+        self.assertIsNone(self.chat["job"])
+        # An option back to its default can't be sent per turn: a new app-server takes that turn.
+        self.session("codex", events[:4] + [turn_of("three", {})], options={"model":"m1"})
+        self.assertEqual(self.outcome, "respawn")
+
     def test_codex_approval_and_stream(self):
         events = [{"id":1,"result":{}},{"id":2,"result":{"thread":{"id":"c"}}},
                   {"id":22,"method":"item/commandExecution/requestApproval","params":{"command":"ls"}},
@@ -295,64 +397,108 @@ class Protocol(unittest.TestCase):
         reply = [m for m in sent if m.get("type") == "control_response"][0]["response"]["response"]
         return reply, untitled(sent), updates
 
-    def run_claude(self, events, queued=lambda: False):
-        sent, updates = [], []
-        @contextmanager
-        def transport(a, cwd, env=None):
-            yield sent.append, lambda alive, cancel=None, tick=False: iter(events)
-        chat = store.fresh("/tmp", "claude")
-        bridge.append_turn(chat, {"role":"user","text":"hi"})
-        with patch.object(providers, "transport", transport):
-            providers.claude(chat, lambda k, v: updates.append((k, v)), lambda: True, None, queued)
+    def run_claude(self, events, **kwargs):
+        sent, updates = self.session("claude", events, **kwargs)
         return untitled(sent), updates
 
-    def test_claude_waits_for_background_agents_before_finishing(self):
-        agent = {"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":True}
-        events = [agent, {"type":"result","result":"waiting"},
-                  {"type":"system","subtype":"task_notification","task_id":"a1","status":"completed"},
-                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"done"}}},
-                  {"type":"result","result":"all done"},
-                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
-        sent, updates = self.run_claude(events)
-        self.assertIn(("status", "Waiting for 1 background agent\u2026"), updates)
-        self.assertIn(("delta", "done"), updates)
-        self.assertGreater(updates.index(("final_text", "all done")), updates.index(("delta", "done")))
-        self.assertEqual(len(sent), 2)  # the prompt, then one context request, only after the agent reported back
+    def prompts(self, sent):
+        return [m["message"]["content"][0]["text"] for m in sent if m.get("type") == "user"]
 
-    def test_claude_session_state_idle_ends_the_turn(self):
-        events = [{"type":"system","subtype":"session_state_changed","state":"running"},
-                  {"type":"result","result":"one"},
-                  {"type":"system","subtype":"session_state_changed","state":"running"},
-                  {"type":"result","result":"two"},
-                  {"type":"system","subtype":"session_state_changed","state":"idle"},
-                  {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
-        sent, updates = self.run_claude(events)
-        self.assertEqual(len(sent), 2)
-        self.assertIn(("final_text", "two"), updates)
+    def test_claude_serves_every_turn_from_one_process(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        init = {"type":"system","subtype":"init","session_id":"s1"}
+        events = [running, init, {"type":"result","result":"one"}, idle,
+                  turn_of("second"), running, {"type":"result","result":"two"}, idle]
+        sent, _ = self.run_claude(events)
+        self.assertEqual(len(self.spawns), 1)
+        self.assertEqual(self.prompts(sent), ["hello", "second"])
+        self.assertEqual([m["text"] for m in self.chat["messages"]], ["hello", "one", "second", "two"])
+        self.assertIsNone(self.chat["job"])
+        self.assertEqual(len([m for m in sent if m.get("request_id") == "context"]), 2)
 
-    def test_queued_message_ends_the_wait_for_background_agents(self):
-        events = [{"type":"system","subtype":"task_started","task_id":"a1","is_backgrounded":True},
-                  {"type":"result","result":"waiting"}, None]
-        sent, updates = self.run_claude(events, queued=lambda: True)
-        self.assertEqual(len(sent), 1)
+    def test_queued_message_is_sent_when_the_turn_ends(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        init = {"type":"system","subtype":"init","session_id":"s1"}
+        events = [running, init, turn_of("next"), {"type":"result","result":"one"}, idle,
+                  running, {"type":"result","result":"two"}, idle]
+        sent, _ = self.run_claude(events)
+        self.assertEqual(self.prompts(sent), ["hello", "next"])
+        self.assertEqual([m["text"] for m in self.chat["messages"]], ["hello", "one", "next", "two"])
+
+    def test_background_task_outlives_the_turn_and_reports_back(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        task = {"type":"system","subtype":"task_started","task_id":"b1","task_type":"local_bash","is_backgrounded":True,
+                "description":"sleep 20"}
+        events = [running, task, {"type":"result","result":"waiting"}, idle,
+                  {"type":"system","subtype":"task_notification","task_id":"b1","status":"completed"},
+                  running, {"type":"result","result":"it finished"}, idle]
+        _, updates = self.run_claude(events)
+        self.assertIn(("background", [dict(id="b1", type="local_bash", description="sleep 20")]), updates)
+        self.assertEqual(self.chat["background"], [])
+        self.assertEqual([(m["role"], m["text"]) for m in self.chat["messages"]],
+                         [("user", "hello"), ("assistant", "waiting"),
+                          ("event", "Background task finished: sleep 20"), ("assistant", "it finished")])
+        self.assertIsNone(self.chat["job"])
+
+    def test_stop_interrupts_the_turn_then_ends_background_tasks(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        task = {"type":"system","subtype":"task_started","task_id":"b1","is_backgrounded":True}
+        events = [running, task, stop_pressed,
+                  {"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"late"}}},
+                  {"type":"result","is_error":True,"result":"interrupted"}, idle, stop_pressed]
+        sent, _ = self.run_claude(events)
+        controls = [m["request"] for m in sent if m.get("type") == "control_request" and m.get("request_id") != "context"]
+        self.assertEqual(controls, [{"subtype":"interrupt"}, {"subtype":"stop_task", "task_id":"b1"}])
+        # The stopped turn's late output and its error stay out of the chat.
+        self.assertEqual((self.chat["messages"][-1]["text"], self.chat["error"]), ("", ""))
+
+    def test_options_change_live_and_effort_needs_a_new_process(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        events = [running, idle, turn_of("two", {"model":"opus", "permission":"edits"}), running, idle]
+        sent, _ = self.run_claude(events, options={"model":"sonnet"})
+        controls = [m["request"] for m in sent if m.get("type") == "control_request" and m.get("request_id") is not None
+                    and m["request"]["subtype"] in ("set_model", "set_permission_mode")]
+        self.assertEqual(controls, [{"subtype":"set_model", "model":"opus"}, {"subtype":"set_permission_mode", "mode":"acceptEdits"}])
+        self.assertIsNone(self.outcome)
+        self.run_claude([running, idle, turn_of("three", {"effort":"high"})], options={})
+        self.assertEqual(self.outcome, "respawn")
+        # The turn is still the chat's: the next process takes it.
+        self.assertIsNotNone(self.chat["job"])
+        self.assertNotEqual(self.chat.get("sent"), self.chat["job"])
+
+    def test_prompt_suggestions_after_the_turn_only(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        suggest = lambda text: {"type":"prompt_suggestion","suggestion":text,"uuid":"u"}
+        events = [running, suggest("too early"), idle, suggest("  run the tests  ")]
+        _, updates = self.run_claude(events)
+        self.assertEqual(self.chat["suggestion"], "run the tests")
+        self.assertNotIn(("suggestion", "too early"), updates)
+        self.assertEqual([providers.suggestion_text(t) for t in ('{"suggestion":null}', "", "x" * 1001, "{not json")],
+                         [None, None, None, "{not json"])
+        # A new turn clears it.
+        turn_of("next")(self)
+        self.assertIsNone(store.read(self.db, self.key)["suggestion"])
+
+    def test_session_ends_after_the_idle_limit(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        task = {"type":"system","subtype":"task_started","task_id":"b1","is_backgrounded":True}
+        with patch.object(bridge, "IDLE_LIMIT", 0):
+            self.run_claude([running, task, idle, None, None])
+            # A background task keeps the process up: the scripted events all ran.
+            self.assertEqual(self.chat["background"], [{"id":"b1", "type":"", "description":""}])
+            sent, _ = self.run_claude([running, idle, turn_of("never sent")])
+        self.assertEqual(self.prompts(sent), ["hello"])
+
+    def test_claude_starts_with_the_chat_options_and_suggestions(self):
+        self.run_claude([], options={"permission":"plan", "model":"m"})
+        args = self.spawns[0]
+        self.assertEqual(args[args.index("--permission-mode") + 1], "plan")
+        self.assertEqual(args[args.index("--model") + 1], "m")
+        self.assertIn("--prompt-suggestions", args)
 
     def test_plan_maps_to_each_agent(self):
         self.assertEqual(providers.CLAUDE_MODES["plan"], "plan")
         self.assertEqual(providers.CODEX_MODES["plan"], ("read-only", "on-request"))
-
-    def test_claude_plan_starts_in_plan_mode(self):
-        events = [{"type":"result","result":"ok"}, {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
-        args = []
-        @contextmanager
-        def transport(a, cwd, env=None):
-            args.append(a)
-            yield (lambda m: None), lambda alive, cancel=None, tick=False: iter(events)
-        chat = store.fresh("/tmp", "claude")
-        chat["options"] = {"permission":"plan"}
-        bridge.append_turn(chat, {"role":"user","text":"hi"})
-        with patch.object(providers, "transport", transport):
-            providers.claude(chat, lambda k, v: None, lambda: True, None)
-        self.assertEqual(args[0][args[0].index("--permission-mode") + 1], "plan")
 
     def test_exit_plan_mode_approval_returns_to_the_previous_mode(self):
         plan = {"plan":"1. do it"}

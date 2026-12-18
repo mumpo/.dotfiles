@@ -1,4 +1,4 @@
-"""Small local commands for the Herdr view; detached workers own agent stdio for a turn."""
+"""Small local commands for the Herdr view; detached workers own a chat's agent process across turns."""
 import hashlib
 import json
 import os
@@ -14,30 +14,62 @@ from pathlib import Path
 
 import history
 import providers
-from store import ROOT, connect, finish, fresh, read, save, stop, transaction
+from store import ROOT, connect, finish, fresh, read, release, save, stop, transaction
 
 
-def worker(db, key, job):
-    # Wait until the sender commits its reservation.
-    with transaction(db):
-        pass
+# How long a chat's agent process stays up with nothing to do: no turn, no background task, no question pending.
+IDLE_LIMIT = float(os.environ.get("HERDR_CHAT_IDLE") or 20 * 60)
+# Updates about the reply in flight; they go nowhere once that turn was stopped or replaced.
+REPLY_UPDATES = {"paragraph", "status", "delta", "final_text", "tool", "agent", "subagent", "checkpoint", "plan",
+                 "enqueue", "error", "shell"}
 
-    def alive():
-        return read(db, key)["job"] == job
 
-    def change(fn):
-        with transaction(db):
-            chat = read(db, key)
-            if chat["job"] != job:
-                raise InterruptedError()
-            fn(chat)
-            save(db, chat)
+class Port:
+    """What an agent session (one process serving a chat across turns) asks of the chat. It holds the chat's
+    worker lease: once the lease changes hands (tab closed, chat cleared, edited), every call ends the session."""
 
-    def update(kind, value):
+    def __init__(self, db, key, lease):
+        self.db, self.key, self.lease = db, key, lease
+        # The chat's turn the agent is answering, if any.
+        self.turn = None
+        self.quiet = time.monotonic()
+
+    def read(self):
+        chat = read(self.db, self.key)
+        if (chat.get("worker") or {}).get("id") != self.lease:
+            raise InterruptedError()
+        return chat
+
+    def alive(self):
+        try:
+            self.read()
+        except InterruptedError:
+            return False
+        return True
+
+    def change(self, fn):
+        with transaction(self.db):
+            chat = self.read()
+            result = fn(chat)
+            save(self.db, chat)
+        return result
+
+    def current(self):
+        """Whether the turn being answered is still the chat's (not stopped, not replaced)."""
+        return self.turn is not None and self.read()["job"] == self.turn
+
+    def update(self, kind, value):
+        turn = self.turn
         def apply(chat):
-            reply = chat["messages"][-1]
-            if kind in ("native", "commands", "context", "cwd", "model"):
+            if kind in REPLY_UPDATES and (turn is None or chat["job"] != turn):
+                return
+            reply = chat["messages"][-1] if chat["messages"] else {}
+            if kind in ("native", "commands", "context", "cwd", "model", "background", "suggestion"):
                 chat[kind] = value
+            elif kind == "error":
+                chat["error"] = value
+            elif kind == "shell":
+                chat["messages"][-2].update(value)
             elif kind == "plan":
                 reply["plan"] = value
             elif kind == "permission":
@@ -77,50 +109,115 @@ def worker(db, key, job):
                 parent, role, model, blocks = value
                 tool = reply.setdefault("tools", {}).setdefault(parent, {"pos": len(reply["text"].rstrip())})
                 record_subagent(tool.setdefault("agent", {}), role, model, blocks)
-        change(apply)
+        self.change(apply)
 
-    def ask(name, details):
+    def ask(self, name, details):
         token = str(uuid.uuid4())
-        change(lambda c: c.update(approval=dict(token=token, name=name, details=details)))
-        while alive():
-            approval = read(db, key)["approval"]
+        self.change(lambda c: c.update(approval=dict(token=token, name=name, details=details)))
+        while True:
+            chat = self.read()
+            if chat["job"] != self.turn:
+                # Stopped while asking: the agent is told no, and the interrupt follows.
+                return dict(allow=False, message="Stopped in Herdr")
+            approval = chat["approval"]
             if approval and "allow" in approval:
-                change(lambda c: c.update(approval=None))
+                self.change(lambda c: c.update(approval=None))
                 return dict(allow=approval["allow"], session=approval.get("session", False),
                             message=approval.get("message", ""), answers=approval.get("answers"),
                             updatedInput=approval.get("updatedInput"))
             time.sleep(.15)
-        raise InterruptedError()
 
-    try:
-        while alive():
-            chat = read(db, key)
-            run = chat["messages"][-2]
-            if run["role"] == "shell" and "code" not in run:
-                # A `!` turn: the command runs first, its output shown as it comes, then the agent sees it.
-                show = lambda out: change(lambda c: c["messages"][-2].update(out))
-                show(run_shell(run["text"], chat["cwd"], alive, show))
-                chat = read(db, key)
-            if chat["agent"] == "codex":
-                providers.codex(chat, update, alive, ask)
+    def pending(self):
+        """The chat, when it holds a turn the agent hasn't been given yet."""
+        chat = self.read()
+        return chat if chat["job"] and chat.get("sent") != chat["job"] else None
+
+    def claim(self, chat):
+        """Takes the pending turn: from now on the agent answers it. A `!` run goes first, its output shown as it
+        comes; the chat as the agent should see it, or None when the run was stopped."""
+        job = chat["job"]
+        def take(c):
+            if c["job"] != job:
+                return False
+            c["sent"] = job
+            return True
+        if not self.change(take):
+            return None
+        self.turn = job
+        run = chat["messages"][-2]
+        if run["role"] == "shell" and "code" not in run:
+            show = lambda out: self.update("shell", out)
+            try:
+                show(run_shell(run["text"], chat["cwd"], self.current, show))
+            except InterruptedError:
+                self.turn = None
+                return None
+        return self.read()
+
+    def end_turn(self):
+        """The agent finished the turn: the next queued message becomes the chat's turn, or the chat goes idle."""
+        turn, self.turn = self.turn, None
+        def advance(c):
+            if c["job"] != turn:
+                return
+            if c["queue"]:
+                finish(c)
+                next_message = c["queue"].pop(0)
+                c["options"] = next_message.pop("options", c["options"])
+                append_turn(c, next_message)
+                c["job"] = str(uuid.uuid4())
             else:
-                providers.claude(chat, update, alive, ask, lambda: bool(read(db, key)["queue"]))
-            def advance(c):
-                if c["queue"]:
-                    finish(c)
-                    next_message = c["queue"].pop(0)
-                    c["options"] = next_message.pop("options", c["options"])
-                    append_turn(c, next_message)
-                else:
-                    stop(c)
-            change(advance)
+                stop(c)
+        self.change(advance)
+
+    def spontaneous(self, text):
+        """The agent started a turn of its own (a background task reported back): it gets a reply after a note
+        saying why, so every reply still follows the message that prompted it."""
+        def start(c):
+            if c["job"]:
+                return None
+            c["messages"].extend([dict(role="event", text=text, at=int(time.time() * 1000)), {"role":"assistant", "text":""}])
+            c.update(job=str(uuid.uuid4()), error="", suggestion=None)
+            c["sent"] = c["job"]
+            return c["job"]
+        self.turn = self.change(start)
+
+    def interrupted(self):
+        """A Stop asked of the agent since the last look."""
+        def take(c):
+            asked = bool(c.get("interrupt"))
+            c["interrupt"] = False
+            return asked
+        return self.read().get("interrupt") and self.change(take)
+
+    def idle(self, busy):
+        """Whether the process has had nothing to do for long enough to go."""
+        if busy or self.turn is not None or self.read()["approval"]:
+            self.quiet = time.monotonic()
+            return False
+        return time.monotonic() - self.quiet > IDLE_LIMIT
+
+
+def worker(db, key, lease):
+    # Wait until the sender commits its reservation.
+    with transaction(db):
+        pass
+    port = Port(db, key, lease)
+    try:
+        # A session ends when idle for long enough; "respawn" restarts the process (an option it can't change live).
+        while True:
+            chat = port.read()
+            session = providers.codex_session if chat["agent"] == "codex" else providers.claude_session
+            if session(chat, port) != "respawn":
+                break
+        port.change(release)
     except InterruptedError:
         pass
     except Exception as exc:
         with transaction(db):
             chat = read(db, key)
-            if chat["job"] == job:
-                stop(chat)
+            if (chat.get("worker") or {}).get("id") == lease:
+                release(chat)
                 chat["error"] = str(exc)
                 save(db, chat)
 
@@ -168,12 +265,32 @@ def append_turn(chat, message):
 
 
 def start_turn(chat, message, options):
-    chat.update(options=options, error="", job=str(uuid.uuid4()))
+    chat.update(options=options, error="", job=str(uuid.uuid4()), suggestion=None)
     append_turn(chat, message)
-    proc = subprocess.Popen([sys.executable,__file__,"worker",chat["id"],chat["job"]],
+    ensure_worker(chat)
+
+
+def running(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def ensure_worker(chat):
+    """The chat's agent process takes the new turn; without a live one, a detached worker starts it."""
+    current = chat.get("worker")
+    if current and running(current["pid"]):
+        return
+    lease = str(uuid.uuid4())
+    proc = subprocess.Popen([sys.executable,__file__,"worker",chat["id"],lease],
                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    chat["pid"] = proc.pid
+    chat.update(worker={"id":lease, "pid":proc.pid}, sent=None, interrupt=False, background=[])
+    chat.pop("pid", None)
 
 
 def retitle(chat):
@@ -443,7 +560,7 @@ def dispatch(db, action, p):
             for slot, key, tab in db.execute("SELECT tabs.slot,chat,tab FROM tabs JOIN hosts USING(slot)").fetchall():
                 if tab not in p["liveTabs"]:
                     stale = read(db, key)
-                    stop(stale)
+                    release(stale)
                     save(db, stale)
                     db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
     if action == "sessions":
@@ -490,10 +607,10 @@ def dispatch(db, action, p):
             assign(db, slot, chat)
         elif action == "resume":
             # Resolve and reserve before displacing the current chat (one transaction).
-            if chat["job"] and not p.get("confirmed"):
+            if (chat["job"] or chat.get("background")) and not p.get("confirmed"):
                 return {"confirmation": True}
             next_chat = import_chat(db, cwd, p["id"])
-            stop(chat)
+            release(chat)
             save(db, chat)
             assign(db, slot, next_chat)
             chat = next_chat
@@ -501,19 +618,23 @@ def dispatch(db, action, p):
             # The old chat stays in history (resumable); this tab gets a blank one.
             next_chat = fresh(cwd, chat["agent"])
             next_chat["options"] = chat["options"]
-            stop(chat)
+            release(chat)
             save(db, chat)
             assign(db, slot, next_chat)
             chat = next_chat
         elif action == "close":
-            stop(chat)
+            release(chat)
             db.execute("DELETE FROM tabs WHERE slot=?", (slot,))
         elif action == "title":
             chat["title"] = p["title"]
             # Only a rename made in the tab bar comes this way: it stops the title following the agent's.
             chat["manualTitle"] = True
         elif action == "stop":
+            # The turn ends here at once; a live agent process is asked to interrupt it, or, with no turn running,
+            # to end the background tasks it left running.
             stop(chat)
+            if chat.get("worker"):
+                chat["interrupt"] = True
         elif action == "approve":
             a = chat["approval"]
             if a and a["token"] == p["token"]:
@@ -542,6 +663,8 @@ def dispatch(db, action, p):
                     if chat["native"]:
                         chat.setdefault("previousNative", []).append(chat["native"])
                     chat["native"] = None
+                    # The agent process holds the old conversation: a new one starts at this boundary.
+                    release(chat)
                 if not chat["messages"] and not chat["native"]:
                     chat["agent"] = p["agent"]
                 start_turn(chat, message, p["options"])
@@ -551,16 +674,14 @@ def dispatch(db, action, p):
         elif action == "state":
             if retitle(chat):
                 save(db, chat)
-            if chat["job"] and chat.get("pid"):
-                try:
-                    os.kill(chat["pid"],0)
-                except ProcessLookupError:
-                    stop(chat)
-                    chat["error"] = "The agent process ended unexpectedly."
-                else:
-                    return chat
-            else:
+            pid = (chat.get("worker") or {}).get("pid") or (chat["job"] and chat.get("pid"))
+            if not pid or running(pid):
                 return chat
+            busy = chat["job"]
+            release(chat)
+            if busy:
+                chat["error"] = "The agent process ended unexpectedly."
+
         else:
             raise ValueError("Unknown action")
         save(db, chat)

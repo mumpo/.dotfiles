@@ -4,6 +4,7 @@ import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pi
   nextCommand, playSound, props, run, setShared, settings, shared, spaces, theme, window } from "herdr";
 
 const FONT = "Inter Variable";
+const HINT = "Ask anything, @ to mention files, / for commands";
 const nameOf = a => a === "claude" ? "Claude Code" : "Codex";
 const EFFORT_SHORT = { low: "Low", medium: "Med", high: "High", auto: "Auto" };
 const shortEffort = e => e ? (EFFORT_SHORT[e] || e) : null;
@@ -178,8 +179,7 @@ export default class Chat extends View {
     this.agents = ["codex", "claude"];
     this.generation = 0;
     this.agent = shared("chat.agent." + this.space) || shared("chat.agent") || "codex";
-    this.input = TextareaState.new({rows:2, placeholder:"Ask anything, @ to mention files, / for commands"});
-    this.input.set_auto_grow(2, 8);
+    this.input = this.newInput(HINT);
     this.modelSearch = InputState.new({placeholder: "Search all models and agents…"});
     this.denyNote = InputState.new({placeholder: "Or tell the agent what to do instead…"});
     // Enter in the note denies with it; empty, Enter allows.
@@ -220,27 +220,7 @@ export default class Chat extends View {
       closeOverlay(p.overlay);
       return;
     }
-    this.input.on("change", (_, cx) => this.suggest(cx));
-    this.input.on("focus", (_, cx) => { this.composerFocused = true; cx.notify(); });
-    this.input.on("blur", (_, cx) => { this.composerFocused = false; cx.notify(); });
-    this.input.on("submit", (e, cx) => {
-      // Shift+Enter: the textarea has already inserted the newline itself.
-      if (e.shift) return;
-      else {
-        // The textarea has already typed the Enter as a newline; take it back out.
-        const at = this.input.selected_range().end, value = this.input.value();
-        if (value[at - 1] === "\n") {
-          this.input.set_value(value.slice(0, at - 1) + value.slice(at));
-          this.input.set_selected_range({start: at - 1, end: at - 1});
-        }
-        this.submit(cx);
-      }
-    });
-    this.input.on("paste_other", (_, cx) => this.task(cx, async () => {
-      const pasted = await this.call("paste");
-      this.names[pasted] = "Pasted image" + (pasted.match(/\.\w+$/)?.[0] ?? ".png");
-      this.images.push(pasted);
-    }));
+    this.wireInput(this.input);
     this.task(cx, async cx => {
       // init can precede the host's tab snapshot. Focus still belongs to the old
       // tab then, so identify the new pane by its unique launch name.
@@ -298,6 +278,7 @@ export default class Chat extends View {
       // Scrolling back to the bottom resumes following.
       if (!this.follow && !this.glideTask && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
+      if (this.chat) this.syncPlaceholder();
       if (!this.chat || this.busy || this.polling) return;
       const title = this.currentTitle();
       if (title && title !== this.observedTitle) {
@@ -308,8 +289,12 @@ export default class Chat extends View {
         return;
       }
       // The agent may retitle the conversation just after its turn ends: keep asking for a few more ticks.
-      if (!this.chat.job && !(this.titleRecheck > 0)) return;
-      if (!this.chat.job) this.titleRecheck--;
+      // Its process stays up between turns and can start one of its own (a background task reporting back), or
+      // leave a prompt suggestion: look in on it every few ticks.
+      if (!this.chat.job) {
+        if (this.titleRecheck > 0) this.titleRecheck--;
+        else if (!this.chat.worker || (this.idleTicks = (this.idleTicks || 0) + 1) % 5) return;
+      }
       this.polling = true;
       const version = this.generation;
       this.call("state").then(c => {
@@ -452,9 +437,13 @@ export default class Chat extends View {
       finally { this.busy = false; cx.notify(); }
     });
   }
-  async close() {
+  async close(cx) {
     if (this.tab && shared("chat.status")?.[this.tab]) setShared("chat.status", {...shared("chat.status"), [this.tab]: null});
-    if (this.slot && !checking()) await this.call("close");
+    if (!this.slot || checking()) return;
+    // On quit the tab is still there: the agent process keeps going, and the tab finds it when the app is back.
+    // A closed tab may still be listed for a moment.
+    await cx.sleep(60);
+    if (!this.tab || !spaces().some(s => s.tabs.some(t => t.id === this.tab))) await this.call("close");
   }
   // "Main checkout" or the linked worktree's name for a git folder; null outside git.
   loadCheckout(cx) {
@@ -696,6 +685,8 @@ export default class Chat extends View {
     }
     if (!this.menu && !this.confirm) {
       if (event.key === "escape" && this.chat?.job) { this.stop(cx); cx.stop_propagation(); }
+      else if (event.key === "right" && !event.modifiers?.shift && !event.modifiers?.alt && !event.modifiers?.platform
+        && !event.modifiers?.control && this.acceptSuggestion(cx)) { cx.stop_propagation(); cx.notify(); }
       return;
     }
     if (event.key === "escape") {
@@ -710,6 +701,60 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  newInput(placeholder) {
+    const input = TextareaState.new({rows:2, placeholder});
+    input.set_auto_grow(2, 8);
+    return input;
+  }
+  wireInput(input) {
+    input.on("change", (_, cx) => this.suggest(cx));
+    input.on("focus", (_, cx) => { this.composerFocused = true; cx.notify(); });
+    input.on("blur", (_, cx) => { this.composerFocused = false; cx.notify(); });
+    input.on("submit", (e, cx) => {
+      // Shift+Enter: the textarea has already inserted the newline itself.
+      if (e.shift) return;
+      else {
+        // The textarea has already typed the Enter as a newline; take it back out.
+        const at = this.input.selected_range().end, value = this.input.value();
+        if (value[at - 1] === "\n") {
+          this.input.set_value(value.slice(0, at - 1) + value.slice(at));
+          this.input.set_selected_range({start: at - 1, end: at - 1});
+        }
+        this.submit(cx);
+      }
+    });
+    input.on("paste_other", (_, cx) => this.task(cx, async () => {
+      const pasted = await this.call("paste");
+      this.names[pasted] = "Pasted image" + (pasted.match(/\.\w+$/)?.[0] ?? ".png");
+      this.images.push(pasted);
+    }));
+  }
+  // The agent's guess at the next prompt (Claude's prompt suggestion), while there is nothing else to show.
+  promptSuggestion() {
+    const c = this.chat;
+    return c?.suggestion && !c.job && this.edit == null && !this.menu && !this.input.value() ? c.suggestion : null;
+  }
+  // The suggestion shows as the composer's placeholder. A textarea's placeholder is fixed when it is made, so an
+  // empty composer gets a new one with the other placeholder, keeping the keyboard.
+  syncPlaceholder() {
+    const wanted = this.promptSuggestion() || HINT;
+    if (wanted === (this.placeholder ?? HINT) || this.input.value()) return;
+    const old = this.input, focused = this.composerFocused;
+    this.input = this.newInput(wanted);
+    this.wireInput(this.input);
+    this.placeholder = wanted;
+    old.release();
+    if (focused) this.input.focus();
+  }
+  // Tab or → on an empty composer takes the suggestion into it, without sending.
+  acceptSuggestion(cx) {
+    const text = this.promptSuggestion();
+    if (!text) return false;
+    this.input.set_value(text);
+    this.input.set_selected_range({start: text.length, end: text.length});
+    this.suggest(cx);
+    return true;
+  }
   // Fill in the highlighted command (the first match until arrowed) without running it.
   complete(cx) {
     if (this.sessions) {
@@ -717,7 +762,7 @@ export default class Chat extends View {
       return true;
     }
     const item = this.menu === "commands" ? this.choices()[this.choice || 0] : null;
-    if (item == null) return false;
+    if (item == null) return this.acceptSuggestion(cx);
     const text = "/" + item + " ";
     this.input.set_value(text);
     this.input.set_selected_range({start: text.length, end: text.length});
@@ -1153,6 +1198,9 @@ export default class Chat extends View {
   reply(m, i) {
     const t = theme();
     const box = v_flex().w_full().max_w(1080).self_center().flex_none().gap(6).py(8);
+    // Why the agent started a turn by itself.
+    if (m.role === "event") return box.py(2).child(h_flex().gap(6).items_center().text_size(12).text_color(t.dim)
+      .child(svg("mods/chat/circle-check.svg").size(13).flex_none()).child(div().min_w(0).truncate().child(m.text)));
     if (m.role === "user" || m.role === "shell") {
       // A `!` run shows as typed.
       box.child(div().self_end().max_w(860).rounded(10).bg(t.hover).px(14).py(10).child(m.role === "shell" ? "!" + m.text : m.text));
@@ -1482,6 +1530,7 @@ export default class Chat extends View {
     composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
     // Subagents still running in the live turn (a background one has its launch result long before it finishes).
     const subagents = c?.job ? this.allAgents().filter(a => a.state === "running").length : 0;
+    const background = c?.background?.length || 0;
     const controls = h_flex().items_center().gap(4);
     // Popups live in the host's overlay layer (Popover), above everything in the window,
     // pinned above their trigger. The open state is this.menu, so select() closes them.
@@ -1561,7 +1610,13 @@ export default class Chat extends View {
             .child(div().child("#" + this.pr.number)))))))
       .when(subagents > 0, el => el.child(h_flex().items_center().gap(6).flex_none()
         .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
-        .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))));
+        .child(div().child(subagents + (subagents === 1 ? " subagent" : " subagents") + " running"))))
+      // What the agent left running past its turn. With no turn running, a click ends it.
+      .when(Boolean(background) && !subagents, el => el.child(h_flex().id("background-tasks").items_center().gap(6).flex_none()
+        .when(!c.job, el => el.cursor_pointer().hover(s => s.text_color(t.foreground)).tooltip("Stop background tasks")
+          .on_click((_, cx) => this.stop(cx)))
+        .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
+        .child(div().child(background + (background === 1 ? " background task" : " background tasks") + " running"))));
     root.child(h_flex().w_full().px(24).pb(14).justify_center()
       .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
     const drawer = this.drawer && this.drawerView(t);
