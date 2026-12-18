@@ -13,9 +13,28 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from history import claude_title, models, native_commands
+
+ENV_MARK = "\0__HERDR_ENV__\0"
+ENV_SKIP = {"PWD", "OLDPWD", "SHLVL", "_"}
+
+
+@lru_cache(maxsize=None)
+def shell_env(cwd):
+    """The user's interactive login shell environment in cwd, as their terminal has it: a Dock-launched app only gets
+    launchd's. Kept in memory (it holds secrets); empty when the shell fails, so the app's own environment stands."""
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    try:
+        out = subprocess.run([shell, "-ilc", "printf '\\0__HERDR_ENV__\\0'; env -0"], cwd=cwd, stdin=subprocess.DEVNULL,
+                             capture_output=True, timeout=10, start_new_session=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    _, mark, tail = out.decode(errors="replace").partition(ENV_MARK)
+    pairs = (entry.partition("=") for entry in tail.split("\0") if "=" in entry) if mark else ()
+    return {k: v for k, _, v in pairs if k not in ENV_SKIP}
 
 
 @contextmanager
@@ -23,7 +42,7 @@ def transport(args, cwd, env=None):
     with tempfile.TemporaryFile() as errors:
         proc = subprocess.Popen(args, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=errors, start_new_session=True, text=True,
-                                env=dict(os.environ, **env) if env else None)
+                                env={**os.environ, **shell_env(cwd), **(env or {})})
         events = queue.Queue()
 
         def reader():
