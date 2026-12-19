@@ -51,6 +51,51 @@ function mergePresentation(state, mergeStateStatus, reviewDecision) {
   }
 }
 
+const FAILED = new Set(["FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED", "CANCELLED"]);
+const CHECK_ORDER = { fail: 0, running: 1, pending: 2, pass: 3, skip: 4 };
+
+// statusCheckRollup mixes Actions/App check runs (status + conclusion) with commit statuses (state).
+function checkOutcome(c) {
+  if (c.__typename === "StatusContext") {
+    if (c.state === "SUCCESS") return "pass";
+    if (FAILED.has(c.state)) return "fail";
+    return "running";
+  }
+  if (c.status === "IN_PROGRESS") return "running";
+  if (c.status !== "COMPLETED") return "pending";
+  if (c.conclusion === "SUCCESS") return "pass";
+  if (FAILED.has(c.conclusion)) return "fail";
+  return "skip";
+}
+
+// A workflow triggered by several PR events reports one run per event: keep the latest of each.
+function parseChecks(rollup) {
+  const latest = new Map();
+  for (const c of rollup ?? []) {
+    const key = `${c.workflowName ?? ""}\0${c.__typename === "StatusContext" ? c.context : c.name}`;
+    const prev = latest.get(key);
+    if (!prev || (c.startedAt ?? "") > (prev.startedAt ?? "")) latest.set(key, c);
+  }
+  return [...latest.values()].map(c => ({
+    name: c.__typename === "StatusContext" ? c.context : c.name,
+    workflow: c.workflowName || null,
+    outcome: checkOutcome(c),
+    url: c.detailsUrl || c.targetUrl || null,
+    startedAt: c.startedAt && !c.startedAt.startsWith("0001") ? c.startedAt : null,
+    completedAt: c.completedAt && !c.completedAt.startsWith("0001") ? c.completedAt : null,
+  })).sort((a, b) => CHECK_ORDER[a.outcome] - CHECK_ORDER[b.outcome]
+    || (a.workflow ?? "").localeCompare(b.workflow ?? "") || a.name.localeCompare(b.name));
+}
+
+function duration(start, end) {
+  if (!start) return "";
+  const secs = Math.max(0, Math.round(((end ? new Date(end) : new Date()) - new Date(start)) / 1000));
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  if (m < 60) return `${m}m ${secs % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 const isDark = hex => {
   const n = parseInt(hex.slice(1, 7), 16);
   return ((n >> 16) * 299 + ((n >> 8) & 255) * 587 + (n & 255) * 114) / 1000 < 128;
@@ -62,8 +107,13 @@ export default class PR extends View {
     this.pr = undefined;
     this.busy = null;
     this.menuOpen = false;
+    this.showSkipped = false;
     this.contextKey = null;
-    cx.timer.every(30000, cx => this.refresh(cx));
+    this.lastRefresh = 0;
+    cx.timer.every(10000, cx => {
+      const live = this.pr?.checks?.some(c => c.outcome === "running" || c.outcome === "pending");
+      if (live || Date.now() - this.lastRefresh >= 30000) this.refresh(cx);
+    });
     this.refresh(cx);
   }
 
@@ -101,11 +151,12 @@ export default class PR extends View {
 
   refresh(cx) {
     this.contextKey = locKey();
+    this.lastRefresh = Date.now();
     const loc = location();
     if (!loc.cwd) { this.pr = null; return; }
     cx.spawn(async cx => {
       const { cwd, on } = loc;
-      const out = await exec("gh", ["pr", "view", "--json", "number,title,state,url,author,updatedAt,isDraft,mergeable,mergeStateStatus,reviewDecision"], { cwd, on, timeout: 15000 }).catch(() => null);
+      const out = await exec("gh", ["pr", "view", "--json", "number,title,state,url,author,updatedAt,isDraft,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup"], { cwd, on, timeout: 15000 }).catch(() => null);
       if (out?.code === 0) {
         try {
           const info = JSON.parse(out.stdout);
@@ -115,6 +166,7 @@ export default class PR extends View {
             number: info.number, title: info.title, state,
             url: info.url, author: info.author?.login ?? "?", updatedAt: info.updatedAt,
             mergeStateStatus: info.mergeStateStatus, reviewDecision: info.reviewDecision,
+            checks: parseChecks(info.statusCheckRollup),
           };
           cx.spawn(async cx => { await this.loadAvatar(this.pr.author, cx); });
         } catch { this.pr = null; }
@@ -191,7 +243,61 @@ export default class PR extends View {
               .child(item("pr-menu-close", "closed", "Close PR", t.ansi1, !this.busy, closePr))));
       }
 
-      content = v_flex().flex_1().p(14).gap(10)
+      const checks = this.pr.checks ?? [];
+      let checksSection = null;
+      if (checks.length) {
+        const look = {
+          fail:    { icon: "check-fail",    color: t.ansi1 },
+          running: { icon: "check-running", color: t.ansi3 },
+          pending: { icon: "check-pending", color: t.ansi3 },
+          pass:    { icon: "check-pass",    color: t.ansi2 },
+          skip:    { icon: "check-skip",    color: t.dim },
+        };
+        const counts = {};
+        for (const c of checks) counts[c.outcome] = (counts[c.outcome] ?? 0) + 1;
+        const summary = [
+          counts.fail && `${counts.fail} failing`,
+          (counts.running || counts.pending) && `${(counts.running ?? 0) + (counts.pending ?? 0)} in progress`,
+          counts.pass && `${counts.pass} passed`,
+          counts.skip && `${counts.skip} skipped`,
+        ].filter(Boolean).join(" · ");
+
+        const row = (c, i) => {
+          const { icon, color } = look[c.outcome];
+          const time = c.outcome === "pending" ? "queued" : c.outcome === "skip" ? "" : duration(c.startedAt, c.completedAt);
+          const glyph = svg(`${ICON}/${icon}.svg`).size(14).flex_none().text_color(color);
+          return h_flex().id(`pr-check-${i}`).h(26).px(6).mx(-6).gap(8).items_center().rounded(6)
+            .tooltip(c.workflow ? `${c.workflow} / ${c.name}` : c.name)
+            .when(!!c.url, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { cx.stop_propagation(); cx.open_url(c.url); }))
+            .child(c.outcome === "running" ? glyph.spin(1200) : glyph)
+            .child(h_flex().flex_1().min_w(0).gap(4).text_size(12)
+              .when(!!c.workflow, el => el
+                .child(div().flex_none().w(96).truncate().text_color(t.dim).child(c.workflow))
+                .child(div().flex_none().text_color(t.dim).child("/")))
+              .child(div().min_w(0).truncate().text_color(c.outcome === "skip" ? t.dim : t.foreground).child(c.name)))
+            .when(!!time, el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(time)));
+        };
+        const shown = checks.filter(c => c.outcome !== "skip");
+        const skipped = checks.filter(c => c.outcome === "skip");
+
+        checksSection = v_flex().gap(2).mt(6)
+          .child(h_flex().items_center().gap(6).pb(4)
+            .child(div().text_size(12).font_semibold().text_color(t.foreground).flex_none().child("Checks"))
+            .child(div().text_size(11).text_color(t.dim).truncate().child(summary)))
+          .children(shown.map(row))
+          .when(skipped.length > 0, el => el
+            .child(h_flex().id("pr-checks-skipped").h(26).px(6).mx(-6).gap(8).items_center().rounded(6)
+              .text_size(12).text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
+              .on_mouse_down("left", stop)
+              .on_click((_e, cx) => { cx.stop_propagation(); this.showSkipped = !this.showSkipped; cx.notify(); })
+              .child(svg(`${ICON}/${this.showSkipped ? "chevron-down" : "chevron-right"}.svg`).size(14).flex_none())
+              .child(`${skipped.length} skipped`))
+            .when(this.showSkipped, el => el.children(skipped.map((c, i) => row(c, shown.length + i)))));
+      }
+
+      content = v_flex().id("pr-content").flex_1().min_h(0).overflow_y_scroll().p(14).gap(10)
         .child(h_flex().items_center()
           .child(div().text_size(12.5).text_color(t.ansi4).cursor_pointer()
             .on_mouse_down("left", stop)
@@ -215,7 +321,8 @@ export default class PR extends View {
           .child(div().text_size(11.5).text_color(t.dim).truncate().child(author))
           .child(div().flex_1())
           .child(div().text_size(11.5).text_color(t.dim).flex_none().child(timeAgo(updatedAt))))
-        .when(!!mergeButton, el => el.child(mergeButton));
+        .when(!!mergeButton, el => el.child(mergeButton))
+        .when(!!checksSection, el => el.child(checksSection));
     }
 
     return v_flex().id("pr-panel").size_full().overflow_hidden().text_color(t.foreground)
