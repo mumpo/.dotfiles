@@ -1,5 +1,5 @@
 import { View, div, image, svg } from "gpui-kit";
-import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, Popover, HoverCard, h_flex, v_flex } from "gpui-base";
+import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, Popover, Popup, HoverCard, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pickFiles,
   nextCommand, playSound, props, run, setShared, settings, shared, spaces, theme, window } from "herdr";
 
@@ -62,7 +62,13 @@ const BUILTIN_COMMANDS = {
   model: "Choose the model",
   effort: "Set the reasoning effort",
   permissions: "Change the permission mode",
+  mcp: "Manage MCP servers",
 };
+const MCP_DOT = {connected: "#2ea043", "needs-auth": "#e5b73b", failed: "#f85149"};
+const MCP_DETAIL = {pending: "Connecting…", "needs-auth": "Needs sign-in", failed: "Failed", disabled: "Disabled"};
+// How long a click's own spinner shows before the worker reports the op as busy itself.
+const MCP_ECHO = 1500;
+const MCP_ROW = 40, MCP_LIST_MAX = 320;
 
 const base = p => String(p || "").split("/").pop();
 // The family without a weight in its name ("… Mono Light" → "… Mono"), so font_weight picks the face.
@@ -201,6 +207,12 @@ export default class Chat extends View {
     this.sessionSearch.on("change", (_, cx) => this.loadSessions(cx, 140));
     this.sessionSearch.on("submit", (_, cx) => this.openSession(cx));
     this.scroll = ScrollHandle.new();
+    // The /mcp panel: open or not, ops clicked here (name → {op, at}), the row under the pointer, and the server
+    // whose sign-in this view asked for (its page opens once the agent hands over the URL).
+    this.mcpOpen = false;
+    this.mcpClicked = {};
+    this.mcpHover = null;
+    this.mcpSignIn = null;
     // The subagent drawer: {msg, id} of the Agent call it shows, null while closed.
     this.drawer = null;
     this.drawerScroll = ScrollHandle.new();
@@ -279,6 +291,11 @@ export default class Chat extends View {
       if (!this.follow && !this.glideTask && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
       if (this.chat) this.syncPlaceholder();
+      const auth = this.chat?.mcp?.auth;
+      if (auth && this.mcpSignIn === auth.name && this.mcpOpened !== auth.token) {
+        this.mcpOpened = auth.token; this.mcpSignIn = null;
+        cx.open_url(auth.url);
+      }
       // An open background command's output: every second while it runs, and once more after it ends.
       if (this.drawer && this.output && ++this.outputTick % 3 === 0) {
         const running = this.backgroundTools().has(this.drawer.id);
@@ -296,7 +313,8 @@ export default class Chat extends View {
       // The agent may retitle the conversation just after its turn ends: keep asking for a few more ticks.
       // Its process stays up between turns and can start one of its own (a background task reporting back), or
       // leave a prompt suggestion: look in on it every few ticks.
-      if (!this.chat.job) {
+      // The MCP panel follows the worker's answers as they come.
+      if (!this.chat.job && !this.mcpOpen) {
         if (this.titleRecheck > 0) this.titleRecheck--;
         else if (!this.chat.worker || (this.idleTicks = (this.idleTicks || 0) + 1) % 5) return;
       }
@@ -384,7 +402,7 @@ export default class Chat extends View {
     this.options = {...chat.options};
     this.agent = chat.agent;
     this.files = []; this.images = []; this.matches = []; this.edit = null;
-    this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null;
+    this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null; this.mcpOpen = false;
     this.input.set_value("");
     // A new copy (a restart, a reload) hasn't seen the tab's name yet: unless the tab was renamed by hand, put the
     // chat's title on it; otherwise take its name as seen. Comparing against nothing would pass for a hand rename.
@@ -486,7 +504,7 @@ export default class Chat extends View {
     });
   }
   commands() {
-    return [...new Set(["resume", "clear", "model", "effort", "permissions", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
+    return [...new Set(["resume", "clear", "model", "effort", "permissions", "mcp", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
   }
   suggest(cx) {
     const value = this.input.value();
@@ -514,6 +532,7 @@ export default class Chat extends View {
     if (this.menu === "commands") {
       if (item === "clear") return this.clear(cx);
       if (item === "resume") { this.input.set_value(""); this.menu = null; return this.openSessions(cx); }
+      if (item === "mcp") { this.input.set_value(""); this.menu = null; return this.toggleMcp(cx); }
       if (["model","effort","permissions"].includes(item)) {
         this.input.set_value("");
         this.menu = item === "permissions" ? "permission" : item;
@@ -640,6 +659,87 @@ export default class Chat extends View {
     this.decide(cx, true, {answers});
   }
   stop(cx) { this.task(cx, async () => { this.chat = await this.call("stop"); }); }
+  // /mcp opens the panel (from the last list the chat holds, refreshed by its agent process) or closes it.
+  toggleMcp(cx) {
+    this.mcpOpen = !this.mcpOpen;
+    if (this.mcpOpen) this.mcpOp("list", null, {}, cx);
+    this.input.focus();
+    cx.notify();
+  }
+  mcpOp(op, name, extra, cx) {
+    if (!this.chat) return;
+    this.mcpClicked[name || ""] = {op, at: Date.now()};
+    if (op === "auth") this.mcpSignIn = name;
+    cx.spawn(async cx => {
+      try { this.chat = await this.call("mcp", {op, name, agent: this.agent, ...extra}); }
+      catch (e) { this.error = String(e.message || e); delete this.mcpClicked[name || ""]; }
+      cx.notify();
+    });
+  }
+  mcpBusy(name) {
+    const clicked = this.mcpClicked[name || ""];
+    return Boolean(this.chat?.mcp?.busy?.[name || ""] || (clicked && Date.now() - clicked.at < MCP_ECHO));
+  }
+  mcpRow(t, s, m) {
+    const busy = this.mcpBusy(s.name), waiting = m?.auth?.name === s.name, hover = this.mcpHover === s.name;
+    const on = s.status !== "disabled";
+    const link = (id, label, fn) => div().id(id).px(8).py(3).rounded(6).text_size(12).text_color(t.muted).cursor_pointer()
+      .hover(x => x.bg(t.raised).text_color(t.foreground)).on_click((_, cx) => { cx.stop_propagation(); fn(cx); }).child(label);
+    const detail = waiting ? "Waiting for sign-in…" : s.status === "connected"
+      ? s.tools + (s.tools === 1 ? " tool" : " tools") : MCP_DETAIL[s.status] || s.status;
+    const row = h_flex().id("mcp-" + s.name).px(16).h(MCP_ROW).gap(10).items_center().flex_none()
+      .on_hover((h, cx) => { if (h) this.mcpHover = s.name; else if (this.mcpHover === s.name) this.mcpHover = null; cx.notify(); })
+      .child(div().size(8).rounded(4).flex_none().bg(MCP_DOT[s.status] || (s.status === "pending" ? t.working : t.dim)))
+      .child(div().text_size(14).truncate().text_color(on ? t.foreground : t.muted).child(s.name))
+      .child(div().id("mcp-detail-" + s.name).text_size(13).text_color(t.dim).flex_none()
+        .when(Boolean(s.error), el => el.tooltip(s.error)).child(detail))
+      .when(busy, el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+      .child(div().flex_1());
+    if (waiting) row.child(link("mcp-reopen-" + s.name, "Open again", cx => cx.open_url(m.auth.url)));
+    else if (!busy && s.auth === "signin") row.child(link("mcp-signin-" + s.name, "Sign in", cx => this.mcpOp("auth", s.name, {}, cx)));
+    else if (!busy && hover && s.auth === "reauth") row.child(link("mcp-reauth-" + s.name, "Re-authenticate", cx => this.mcpOp("auth", s.name, {}, cx)));
+    else if (!busy && hover && s.status === "failed") row.child(link("mcp-retry-" + s.name, "Reconnect", cx => this.mcpOp("reconnect", s.name, {}, cx)));
+    if (s.toggle) row.child(div().id("mcp-switch-" + s.name).w(36).h(20).p(2).rounded(10).flex().flex_none().items_center()
+      .when(on, el => el.justify_end()).bg(on ? t.foreground : t.raised).border_1().border_color(on ? t.foreground : t.border)
+      .when(busy, el => el.opacity(0.5))
+      .when(!busy, el => el.cursor_pointer().on_click((_, cx) => this.mcpOp("toggle", s.name, {enabled: !on}, cx)))
+      .tooltip(on ? "Turn off" : "Turn on")
+      .child(div().size(14).rounded(7).bg(on ? t.background : t.muted)));
+    return row;
+  }
+  // The panel sits above the composer in the overlay layer, like the pickers: drawn in the composer's own tree it
+  // would lie over the transcript, which takes the wheel, so its list could not scroll.
+  withMcpPanel(t, composer) {
+    return Popup.new("mcp-popup", composer).w_full().max_w(1080).anchor("bottom_left")
+      .when(this.mcpOpen, el => el.content(div().pb(6).child(this.mcpPanel(t))));
+  }
+  mcpPanel(t) {
+    const m = this.chat?.mcp, servers = m?.servers;
+    const connected = (servers || []).filter(s => s.status === "connected").length;
+    // A definite height, not just a cap: with max_h alone the area clips its rows but never scrolls them.
+    const rows = servers?.length || 0;
+    const list = v_flex().id("mcp-list").overflow_y_scrollbar().py(4)
+      .when(rows > 0, el => el.h(Math.min(rows * MCP_ROW + 8, MCP_LIST_MAX)));
+    if (!servers) list.child(h_flex().px(16).py(10).gap(8).items_center().text_size(13).text_color(t.dim)
+      .child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900))
+      .child(div().child("Loading…")));
+    else if (!servers.length) list.child(div().px(16).py(10).text_size(13).text_color(t.dim).child("No MCP servers configured"));
+    else for (const s of servers) list.child(this.mcpRow(t, s, m));
+    return v_flex().id("mcp-panel").font_family(FONT).w(this.composerWidth || 600).rounded(12).border_1().border_color(t.border).bg(t.background)
+      .shadow_sm().overflow_hidden()
+      .child(h_flex().px(16).py(10).gap(6).items_center().border_b(1).border_color(t.border)
+        .child(div().text_size(14).child("MCP servers"))
+        .when(Boolean(servers), el => el.child(div().text_size(14).text_color(t.muted).child("· " + connected + " connected")))
+        .when(this.mcpBusy(""), el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .child(div().flex_1())
+        .child(div().id("mcp-close").p(4).rounded(6).cursor_pointer().text_color(t.muted)
+          .hover(s => s.bg(t.raised).text_color(t.foreground)).tooltip("Close")
+          .on_click((_, cx) => { this.mcpOpen = false; this.input.focus(); cx.notify(); })
+          .child(svg("mods/chat/close.svg").size(16))))
+      .when(Boolean(m?.notice), el => el.child(div().px(16).pt(8).text_size(13).text_color(t.muted).child(m.notice)))
+      .when(Boolean(m?.error), el => el.child(div().px(16).pt(8).text_size(13).text_color("#f85149").child(m.error)))
+      .child(list);
+  }
   menuKey(event, cx) {
     // The textarea treats Cmd+X as cut, so the global cmd-x (pane.close) never
     // reaches the host while a chat tab is focused. Close the tab ourselves.
@@ -662,6 +762,12 @@ export default class Chat extends View {
     }
     if (!this.drawer && !this.sessions && (event.keystroke === "ctrl-d" || event.keystroke === "ctrl-u")) {
       this.halfPage(event.keystroke === "ctrl-d" ? 1 : -1, cx);
+      cx.stop_propagation();
+      cx.notify();
+      return;
+    }
+    if (this.mcpOpen && event.key === "escape" && !this.menu && !this.sessions) {
+      this.mcpOpen = false;
       cx.stop_propagation();
       cx.notify();
       return;
@@ -780,6 +886,7 @@ export default class Chat extends View {
     const value = this.input.value().trim();
     if (/^\/clear\s*$/.test(value)) return this.clear(cx);
     if (/^\/resume\s*$/.test(value)) return this.openSessions(cx);
+    if (/^\/mcp\s*$/.test(value)) { this.input.set_value(""); this.menu = null; return this.toggleMcp(cx); }
     if (value.startsWith("!")) {
       const command = value.slice(1).trim();
       if (!command) return;
@@ -1398,7 +1505,12 @@ export default class Chat extends View {
           .child(svg("mods/chat/arrow-down.svg").size(14).flex_none())
           .child(div().child("New agent replies"))))));
     const shellMode = this.input.value().startsWith("!");
-    const composer = v_flex().relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1()
+    const composer = v_flex().id("composer").relative().w_full().max_w(1080).p(10).gap(6).rounded(12).border_1()
+      // The MCP panel above it takes its width.
+      .on_size_change((size, cx) => {
+        const width = Math.round(size.width / (settings().zoom || 1));
+        if (width !== this.composerWidth) { this.composerWidth = width; cx.notify(); }
+      })
       .border_color(shellMode ? t.ansi5 : t.border).bg(t.background)
       .when(this.composerFocused, el => el.shadow_sm()).when(!this.composerFocused, el => el.shadow_xs());
     // Menus and popovers float above the composer instead of pushing its content down.
@@ -1725,7 +1837,7 @@ export default class Chat extends View {
       // What the agent left running past its turn. A click opens it in the drawer; with several, pick one first.
       .when(Boolean(background) && !subagents, el => el.child(this.backgroundIndicator(t, c.background)));
     root.child(h_flex().w_full().px(24).pb(14).justify_center()
-      .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || composer.child(controls)).child(folder)));
+      .child(v_flex().w_full().max_w(1080).gap(10).child(approvalBox || this.withMcpPanel(t, composer.child(controls))).child(folder)));
     const drawer = this.drawer && this.drawerView(t);
     if (this.drawer && !drawer) this.drawer = null;
     if (drawer) root.relative().child(drawer);

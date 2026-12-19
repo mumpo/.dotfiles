@@ -51,6 +51,53 @@ class Sessions(unittest.TestCase):
         self.assertIsNotNone(chat["job"])
         self.assertEqual((chat["stopTasks"], chat["interrupt"]), (["b1"], False))
 
+    def test_mcp_action_queues_for_a_worker_it_starts(self):
+        mcp = lambda **args: bridge.dispatch(self.db, "mcp", dict(cwd=str(self.root), slot="a", agent="claude", **args))
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            chat = mcp(op="toggle", name="blender", enabled=False)
+            self.assertEqual(proc.call_count, 1)
+            # A live worker takes the next one.
+            chat = mcp(op="list")
+            self.assertEqual(proc.call_count, 1)
+        # Before the first message, the agent is still the composer's choice.
+        self.assertEqual(chat["agent"], "claude")
+        self.assertEqual([(r["op"], r.get("name"), r.get("enabled")) for r in chat["mcpRequests"]],
+                         [("toggle", "blender", False), ("list", None, None)])
+        with self.assertRaises(ValueError):
+            mcp(op="rm")
+        # Letting the process go drops what it hadn't done, and keeps the list as the panel's cache.
+        with store.transaction(self.db):
+            stored = store.read(self.db, chat["id"])
+            stored["mcp"] = {"servers": [{"name": "x"}], "busy": {"x": "toggle"}, "auth": {"name": "x"}}
+            store.release(stored)
+        self.assertEqual((stored["mcpRequests"], stored["mcp"]["busy"], stored["mcp"]["auth"]), ([], {}, None))
+        self.assertEqual(stored["mcp"]["servers"], [{"name": "x"}])
+
+    def test_mcp_replaces_an_outdated_worker_once_it_is_idle(self):
+        key = self.call("state")["id"]
+        with store.transaction(self.db):
+            chat = store.read(self.db, key)
+            chat.update(job="j", worker={"id":"old", "pid":os.getpid()})
+            store.save(self.db, chat)
+        mcp = lambda **args: bridge.dispatch(self.db, "mcp", dict(cwd=str(self.root), slot="a", agent="codex", **args))
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            # Mid-turn it waits, and says why.
+            chat = mcp(op="list")
+            self.assertEqual((chat["worker"]["id"], chat["mcp"]["notice"]), ("old", bridge.MCP_STALE))
+            with store.transaction(self.db):
+                chat = store.read(self.db, chat["id"])
+                chat["job"] = None
+                store.save(self.db, chat)
+            # The view's poll replaces it once the turn is over, keeping the request.
+            chat = self.call("state")
+            self.assertEqual(proc.call_count, 1)
+        self.assertNotEqual(chat["worker"]["id"], "old")
+        self.assertEqual(chat["worker"]["version"], bridge.code_version())
+        self.assertEqual([r["op"] for r in chat["mcpRequests"]], ["list"])
+        self.assertNotIn("notice", chat["mcp"])
+
     def test_shell_starts_a_turn_its_worker_runs(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = os.getpid()
@@ -208,6 +255,9 @@ class Sessions(unittest.TestCase):
         self.assertEqual(done["approval"]["answers"], {"q":["a"]})
         self.assertEqual(done["approval"]["updatedInput"], {"k":1})
         self.assertIs(done["approval"]["allow"], True)
+
+
+MCP0 = 1 << 20
 
 
 def untitled(sent):
@@ -396,6 +446,91 @@ class Protocol(unittest.TestCase):
         self.assertIn({"id":22,"result":{"decision":"accept"}}, sent)
         self.assertIn(("delta","hello"),updates)
         self.assertIn(("checkpoint","t"),updates)
+
+    def mcp_chat(self, agent, *requests, job=False):
+        chat = store.fresh("/tmp", agent)
+        if job:
+            bridge.append_turn(chat, {"role":"user","text":"hello"})
+            chat["job"] = "j1"
+        chat["mcpRequests"] = [dict(r, id=str(n)) for n, r in enumerate(requests)]
+        return chat
+
+    def test_claude_mcp_toggle_then_lists(self):
+        status = {"mcpServers":[
+            {"name":"zed","status":"disabled","scope":"user","tools":[],"config":{"type":"stdio"}},
+            {"name":"Docs","status":"connected","scope":"claudeai","tools":[{}, {}],"config":{"type":"claudeai-proxy"}},
+            {"name":"remote","status":"needs-auth","scope":"user","tools":[],"config":{"type":"http"}}]}
+        events = [{"type":"control_response","response":{"subtype":"success","request_id":"mcp:%d" % MCP0}},
+                  {"type":"control_response","response":{"subtype":"success","request_id":"mcp:%d" % (MCP0 + 1),
+                                                          "response":status}}]
+        sent, _ = self.session("claude", events, chat=self.mcp_chat("claude", {"op":"toggle","name":"zed","enabled":False}))
+        asked = [m["request"] for m in sent if str(m.get("request_id")).startswith("mcp:")]
+        self.assertEqual(asked, [{"subtype":"mcp_toggle","serverName":"zed","enabled":False}, {"subtype":"mcp_status"}])
+        servers = self.chat["mcp"]["servers"]
+        self.assertEqual([(s["name"], s["status"], s["tools"], s["auth"]) for s in servers],
+                         [("Docs", "connected", 2, "reauth"), ("remote", "needs-auth", 0, "signin"), ("zed", "disabled", 0, None)])
+        self.assertEqual(self.chat["mcp"]["busy"], {})
+        # Nothing for the process to take: it never sent a message.
+        self.assertFalse([m for m in sent if m.get("type") == "user"])
+
+    def test_claude_mcp_sign_in_hands_over_the_url(self):
+        events = [{"type":"control_response","response":{"subtype":"success","request_id":"mcp:%d" % MCP0,
+                   "response":{"authUrl":"https://auth/x","requiresUserAction":True,"callbackExpected":True}}}]
+        self.session("claude", events, chat=self.mcp_chat("claude", {"op":"auth","name":"remote"}))
+        auth = self.chat["mcp"]["auth"]
+        self.assertEqual((auth["name"], auth["url"]), ("remote", "https://auth/x"))
+        self.assertTrue(auth["token"])
+
+    def test_claude_mcp_failure_is_reported(self):
+        events = [{"type":"control_response","response":{"subtype":"error","request_id":"mcp:%d" % MCP0,"error":"nope"}}]
+        self.session("claude", events, chat=self.mcp_chat("claude", {"op":"reconnect","name":"x"}))
+        self.assertEqual((self.chat["mcp"]["error"], self.chat["mcp"]["busy"]), ("nope", {}))
+
+    def test_claude_mcp_mid_turn(self):
+        events = [{"type":"result","result":"ok"}, {"type":"control_response","response":{"subtype":"error","request_id":"context"}}]
+        sent, _ = self.run_claude(events, chat=self.mcp_chat("claude", {"op":"list"}, job=True))
+        self.assertEqual(self.prompts(sent), ["hello"])
+        self.assertIn({"subtype":"mcp_status"}, [m["request"] for m in sent if m.get("type") == "control_request"])
+        self.assertEqual(self.chat["messages"][-1]["text"], "ok")
+
+    def test_codex_mcp_lists_without_a_thread_and_toggles(self):
+        origin = lambda: {"name":{"type":"user","file":"/u/config.toml","profile":None},"version":"v"}
+        config = {"config":{"mcp_servers":{"blender":{"enabled":False}, "solid":{}}},
+                  "origins":{"mcp_servers.blender.command":origin(), "mcp_servers.solid.command":origin()}}
+        status = {"data":[{"name":"solid","authStatus":"unsupported","tools":{"a":{},"b":{}},"runtimeStatus":None,"toolsError":None},
+                          {"name":"codex_apps","authStatus":"bearerToken","tools":{"c":{}},"runtimeStatus":None,"toolsError":None}],
+                  "nextCursor":None}
+        def toggle(test):
+            with store.transaction(test.db):
+                chat = store.read(test.db, test.key)
+                chat["mcpRequests"] = [{"id":"t","op":"toggle","name":"blender","enabled":True}]
+                store.save(test.db, chat)
+        events = [{"id":1,"result":{}}, {"id":MCP0,"result":config}, {"id":MCP0 + 1,"result":status},
+                  toggle, {"id":MCP0 + 2,"result":{}}, {"id":MCP0 + 3,"result":{}},
+                  {"id":MCP0 + 4,"result":config}, {"id":MCP0 + 5,"result":status}]
+        sent, _ = self.session("codex", events, chat=self.mcp_chat("codex", {"op":"list"}))
+        methods = [m["method"] for m in sent if "id" in m]
+        self.assertEqual(methods, ["initialize", "config/read", "mcpServerStatus/list", "config/value/write",
+                                   "config/mcpServer/reload", "config/read", "mcpServerStatus/list"])
+        write = [m["params"] for m in sent if m.get("method") == "config/value/write"][0]
+        self.assertEqual(write, {"keyPath":"mcp_servers.blender.enabled", "value":True, "mergeStrategy":"replace",
+                                 "filePath":"/u/config.toml"})
+        servers = self.chat["mcp"]["servers"]
+        self.assertEqual([(s["name"], s["status"], s["tools"], s["toggle"], s["source"]) for s in servers],
+                         [("blender", "disabled", 0, True, "user"), ("codex_apps", "connected", 1, False, "built-in"),
+                          ("solid", "connected", 2, True, "user")])
+        self.assertIsNone(self.chat["native"])
+
+    def test_codex_mcp_worker_switches_agent_before_the_first_message(self):
+        events = [{"id":1,"result":{}}, turn_of("hi")]
+        def adopt(test):
+            with store.transaction(test.db):
+                chat = store.read(test.db, test.key)
+                chat["agent"] = "claude"
+                store.save(test.db, chat)
+        sent, _ = self.session("codex", [events[0], adopt, events[1]], chat=self.mcp_chat("codex"))
+        self.assertEqual(self.outcome, "respawn")
+        self.assertFalse([m for m in sent if m.get("method", "").startswith("thread/")])
 
     def claude_tool(self, name, tool_input, answer, options=None):
         events = [{"type":"control_request","request_id":"r","request":{"subtype":"can_use_tool","tool_name":name,"input":tool_input}},

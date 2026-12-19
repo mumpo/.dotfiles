@@ -67,6 +67,8 @@ class Port:
             reply = chat["messages"][-1] if chat["messages"] else {}
             if kind in ("native", "commands", "context", "cwd", "model", "background", "suggestion"):
                 chat[kind] = value
+            elif kind == "mcp":
+                chat["mcp"] = {**(chat.get("mcp") or {}), **value}
             elif kind == "error":
                 chat["error"] = value
             elif kind == "shell":
@@ -198,6 +200,13 @@ class Port:
             return tasks
         return self.change(take) if self.read().get("stopTasks") else []
 
+    def mcp_requests(self):
+        """What the MCP panel asked of the agent since the last look."""
+        def take(c):
+            requests, c["mcpRequests"] = c.get("mcpRequests") or [], []
+            return requests
+        return self.change(take) if self.read().get("mcpRequests") else []
+
     def idle(self, busy):
         """Whether the process has had nothing to do for long enough to go."""
         if busy or self.turn is not None or self.read()["approval"]:
@@ -297,8 +306,44 @@ def ensure_worker(chat):
     proc = subprocess.Popen([sys.executable,__file__,"worker",chat["id"],lease],
                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                             start_new_session=True)
-    chat.update(worker={"id":lease, "pid":proc.pid}, sent=None, interrupt=False, stopTasks=[], background=[])
+    chat.update(worker={"id":lease, "pid":proc.pid, "version":code_version()}, sent=None, interrupt=False,
+                stopTasks=[], background=[])
     chat.pop("pid", None)
+
+
+WORKER_CODE = ("bridge.py", "providers.py", "store.py", "history.py")
+
+
+def code_version():
+    """The worker code as it is now: a worker keeps running the code it started with."""
+    digest = hashlib.sha1()
+    for name in WORKER_CODE:
+        digest.update((Path(__file__).parent / name).read_bytes())
+    return digest.hexdigest()[:12]
+
+
+MCP_STALE = "This chat's agent started before an update. The MCP list loads once it has nothing running."
+
+
+def refresh_worker(chat):
+    """A worker started on older code may not serve the MCP panel's requests: once it has nothing running, a
+    current one replaces it (the agent session resumes). Whether the chat changed."""
+    worker = chat.get("worker")
+    if not chat.get("mcpRequests") or not worker or not running(worker["pid"]) or worker.get("version") == code_version():
+        return False
+    mcp = chat.get("mcp") or {}
+    if chat["job"] or chat.get("background") or chat.get("approval"):
+        if mcp.get("notice") == MCP_STALE:
+            return False
+        chat["mcp"] = dict(mcp, notice=MCP_STALE)
+        return True
+    requests = chat["mcpRequests"]
+    release(chat)
+    chat["mcpRequests"] = requests
+    if chat.get("mcp"):
+        chat["mcp"].pop("notice", None)
+    ensure_worker(chat)
+    return True
 
 
 def retitle(chat):
@@ -647,6 +692,21 @@ def dispatch(db, action, p):
             stop(chat)
             if chat.get("worker"):
                 chat["interrupt"] = True
+        elif action == "mcp":
+            # The chat's agent process carries it out (a new one starts if none is up), so a change applies to the
+            # live session. Before the first message the agent is still the composer's choice.
+            if p["op"] not in MCP_OPS:
+                raise ValueError("Unknown MCP action")
+            if not chat["messages"] and not chat["native"]:
+                chat["agent"] = p["agent"]
+            request = {"id": str(uuid.uuid4()), "op": p["op"]}
+            if p.get("name"):
+                request["name"] = str(p["name"])
+            if p["op"] == "toggle":
+                request["enabled"] = p.get("enabled") is True
+            chat["mcpRequests"] = [*(chat.get("mcpRequests") or []), request]
+            if not refresh_worker(chat):
+                ensure_worker(chat)
         elif action == "approve":
             a = chat["approval"]
             if a and a["token"] == p["token"]:
@@ -690,6 +750,10 @@ def dispatch(db, action, p):
         elif action == "state":
             if retitle(chat):
                 save(db, chat)
+            # The MCP panel's requests may wait for an outdated worker's turn to end.
+            if refresh_worker(chat):
+                save(db, chat)
+                return chat
             pid = (chat.get("worker") or {}).get("pid") or (chat["job"] and chat.get("pid"))
             if not pid or running(pid):
                 return chat
@@ -704,6 +768,7 @@ def dispatch(db, action, p):
         return None if action == "close" else chat
 
 
+MCP_OPS = ("list", "toggle", "auth", "reconnect")
 LAZY_FIELDS = ("content", "aggregatedOutput")
 LAZY_OUTPUT = 4000
 PREVIEW_LINES = 14

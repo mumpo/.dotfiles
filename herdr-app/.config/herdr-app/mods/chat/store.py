@@ -26,10 +26,12 @@ def connect():
 def fresh(cwd, agent):
     # `job`: the turn in flight. `worker`: the process serving the chat across turns ({id, pid}), `sent`: the last
     # turn it took. `interrupt`: a Stop for it to carry out; `stopTasks`: background tasks stopped one by one.
-    # `background`: tasks the agent left running.
+    # `background`: tasks the agent left running. `mcpRequests`: MCP panel ops for the worker to carry out;
+    # `mcp`: what it last reported about the MCP servers ({servers, busy, auth, error}), kept as the panel's cache.
     return dict(id=str(uuid.uuid4()), cwd=cwd, agent=agent, native=None, title="Chat",
                 messages=[], queue=[], job=None, approval=None, error="", options={},
-                worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None)
+                worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None,
+                mcpRequests=[], mcp=None)
 
 
 def save(db, chat):
@@ -75,4 +77,7 @@ def stop(chat):
 def release(chat):
     """Ends the turn and lets the chat's agent process go: its worker sees the lease gone and exits."""
     stop(chat)
-    chat.update(worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None)
+    chat.update(worker=None, sent=None, interrupt=False, stopTasks=[], background=[], suggestion=None, mcpRequests=[])
+    # Nothing is in flight once the process is gone; the server list stays as the panel's cache.
+    if chat.get("mcp"):
+        chat["mcp"].update(busy={}, auth=None)

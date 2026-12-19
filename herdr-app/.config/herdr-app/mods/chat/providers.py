@@ -240,13 +240,14 @@ def codex_overrides(opts):
 def codex_session(chat, port):
     """One Codex app-server serving the chat across turns, each turn carrying the chat's current options. It ends
     when the chat lets it go, when idle for long enough, or with "respawn" when an option goes back to the default
-    (a turn can't unset one)."""
-    opts = chat["options"]
-    previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
-    checkpoint = previous.get("checkpoint") if not chat["native"] else None
-    applied = codex_overrides(opts)
-    state = dict(sid=None, turn=None, running=False, forked=bool(checkpoint), plan=None, plan_text="", last_text="")
-    requests = iter(range(10, 1 << 30))
+    (a turn can't unset one). The thread starts with the first turn: a process started for the MCP panel has none."""
+    applied = {}
+    state = dict(sid=None, ready=False, starting=False, turn=None, running=False, forked=False, plan=None,
+                 plan_text="", last_text="")
+    requests = iter(range(10, 1 << 20))
+    mcp = McpPanel(port)
+    # The servers' config and where each one is defined, from the last list.
+    mcp_config = dict(servers={}, files={})
 
     with transport(["codex", "app-server", "--stdio"], chat["cwd"]) as (send, incoming):
         def request(i, method, params):
@@ -280,18 +281,92 @@ def codex_session(chat, port):
             state.update(running=True, turn=None, plan=(plan, plan_model), plan_text="", last_text="")
             request(next(requests), "turn/start", params)
 
+        def start_thread(chat):
+            """Starts, resumes or forks the chat's thread, as the chat stands now."""
+            opts = chat["options"]
+            previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
+            checkpoint = previous.get("checkpoint") if not chat["native"] else None
+            applied.clear()
+            applied.update(codex_overrides(opts))
+            state.update(starting=True, forked=bool(checkpoint))
+            config = {"cwd":chat["cwd"]}
+            if opts.get("model"):
+                config["model"] = opts["model"]
+            if opts.get("permission"):
+                sandbox, policy = CODEX_MODES.get(opts["permission"], (opts["permission"], "on-request"))
+                config.update(sandbox=sandbox, approvalPolicy=policy)
+            if chat["native"]:
+                config["threadId"] = chat["native"]
+            method = "thread/resume" if chat["native"] else "thread/start"
+            if checkpoint:
+                method = "thread/fork"
+                config.update(threadId=checkpoint["session"], lastTurnId=checkpoint["turn"])
+            request(2, method, config)
+
+        def mcp_request(op, name, method, params=None):
+            message = dict(id=mcp.track(op, name), method=method)
+            if params is not None:
+                message["params"] = params
+            send(message)
+
+        def mcp_list(name=None):
+            # The config first: it has the servers turned off, which the status list leaves out.
+            mcp_request("config", name, "config/read", {"cwd":chat["cwd"]})
+
+        def mcp_housekeeping():
+            for r in mcp.requests():
+                name = r.get("name")
+                if r["op"] == "toggle":
+                    if name not in mcp_config["files"]:
+                        mcp.failed("toggle", name, name + " isn't in a Codex config file.")
+                        continue
+                    mcp_request("toggle", name, "config/value/write", {
+                        "keyPath":"mcp_servers.%s.enabled" % name, "value":r["enabled"], "mergeStrategy":"replace",
+                        "filePath":mcp_config["files"][name][1]})
+                elif r["op"] == "reconnect":
+                    mcp_request("reload", name, "config/mcpServer/reload")
+                elif r["op"] == "auth":
+                    mcp_request("auth", name, "mcpServer/oauth/login", {"name":name, "threadId":state["sid"]})
+                else:
+                    mcp_list()
+            if mcp.due():
+                mcp_list()
+
+        def mcp_reply(event, op, name):
+            if "error" in event:
+                mcp.failed(op, name, event["error"].get("message"))
+                return
+            result = event.get("result") or {}
+            if op == "config":
+                mcp_config["servers"], mcp_config["files"] = codex_config(result)
+                mcp_request("list", name, "mcpServerStatus/list",
+                            {"detail":"toolsAndAuthOnly", "limit":200, "threadId":state["sid"]})
+            elif op == "list":
+                mcp.listed(codex_servers(result.get("data") or [], mcp_config["servers"], mcp_config["files"]), name)
+            elif op == "toggle":
+                mcp_request("reload", name, "config/mcpServer/reload")
+            elif op == "auth" and result.get("authorizationUrl"):
+                mcp.signing_in(name, result["authorizationUrl"])
+            else:
+                mcp_list(name)
+
         def housekeeping():
+            if state["ready"]:
+                mcp_housekeeping()
             if port.interrupted() and state["running"] and state["turn"]:
                 request(4, "turn/interrupt", {"threadId":state["sid"], "turnId":state["turn"]})
-            if state["sid"] and not state["running"]:
-                chat = port.pending()
+            chat = None if state["running"] else port.pending()
+            if chat and chat["agent"] != "codex":
+                return "respawn"
+            if chat and state["ready"] and not state["starting"]:
+                start_thread(chat)
+            if state["sid"] and chat:
+                if set(applied) - set(codex_overrides(chat["options"])):
+                    return "respawn"
+                chat = port.claim(chat)
                 if chat:
-                    if set(applied) - set(codex_overrides(chat["options"])):
-                        return "respawn"
-                    chat = port.claim(chat)
-                    if chat:
-                        begin(chat)
-            return "idle" if port.idle(state["running"]) else None
+                    begin(chat)
+            return "idle" if port.idle(state["running"] or mcp.waiting()) else None
 
         def cancel():
             if state["sid"] and state["turn"]:
@@ -307,7 +382,15 @@ def codex_session(chat, port):
 
         def handle(event):
             i, method, data = event.get("id"), event.get("method", ""), event.get("params", {})
-            if i is not None and not method:
+            if i in mcp.pending and not method:
+                mcp_reply(event, *mcp.take(i))
+            elif method == "mcpServer/oauthLogin/completed":
+                if mcp.auth and mcp.auth["name"] == data.get("name"):
+                    mcp.auth = None
+                    if not data.get("success"):
+                        mcp.failed("auth", data.get("name"), data.get("error") or "Sign-in failed")
+                mcp_list()
+            elif i is not None and not method:
                 if "error" in event:
                     message = event["error"].get("message", "Codex request failed")
                     if i in (1, 2):
@@ -316,19 +399,12 @@ def codex_session(chat, port):
                         return turn_over(message)
                 elif i == 1:
                     send({"method":"initialized"})
-                    config = {"cwd":chat["cwd"]}
-                    if opts.get("model"):
-                        config["model"] = opts["model"]
-                    if opts.get("permission"):
-                        sandbox, policy = CODEX_MODES.get(opts["permission"], (opts["permission"], "on-request"))
-                        config.update(sandbox=sandbox, approvalPolicy=policy)
-                    if chat["native"]:
-                        config["threadId"] = chat["native"]
-                    method = "thread/resume" if chat["native"] else "thread/start"
-                    if checkpoint:
-                        method = "thread/fork"
-                        config.update(threadId=checkpoint["session"], lastTurnId=checkpoint["turn"])
-                    request(2, method, config)
+                    state["ready"] = True
+                    # A chat with a thread resumes it at once (the MCP list then shows its live connections).
+                    current = port.read()
+                    if current["native"]:
+                        start_thread(current)
+                    return housekeeping()
                 elif i == 2:
                     state["sid"] = event["result"]["thread"]["id"]
                     port.update("native", state["sid"])
@@ -463,6 +539,145 @@ def agent_info(event):
 
 TITLE_EVERY = 4
 
+# While a sign-in waits or a server is connecting, the session looks at the servers this often (s); a sign-in nobody
+# finished is given up after AUTH_LIMIT.
+MCP_POLL = 2
+AUTH_LIMIT = 300
+MCP_STATUSES = ("connected", "pending", "needs-auth", "failed", "disabled")
+
+
+class McpPanel:
+    """The MCP panel's requests as one agent session serves them: what is in flight, and what the chat is told."""
+
+    def __init__(self, port):
+        self.port = port
+        # Server name ("" for the whole list) -> the op the panel is waiting on.
+        self.busy = {}
+        # The sign-in in progress: {name, url, token, started, reconnect}.
+        self.auth = None
+        self.servers = None
+        self.listing = False
+        self.polled = 0
+        # Request id -> (op, server name), for the replies.
+        self.pending = {}
+        self.ids = iter(range(1 << 20, 1 << 30))
+
+    def track(self, op, name=None):
+        ident = next(self.ids)
+        self.pending[ident] = (op, name)
+        if op == "list":
+            self.listing = True
+        return ident
+
+    def take(self, ident):
+        return self.pending.pop(ident, (None, None))
+
+    def report(self, **extra):
+        auth = self.auth and {k: self.auth[k] for k in ("name", "url", "token")}
+        self.port.update("mcp", dict(busy=dict(self.busy), auth=auth, **extra))
+
+    def requests(self):
+        found = self.port.mcp_requests()
+        for r in found:
+            self.busy[r.get("name") or ""] = r["op"]
+        if found:
+            self.report(error="")
+        return found
+
+    def listed(self, servers, name=None):
+        self.servers, self.listing = servers, False
+        self.busy.pop(name or "", None)
+        if self.auth and any(s["name"] == self.auth["name"] and s["status"] == "connected" for s in servers):
+            self.auth = None
+        self.report(servers=servers, at=int(time.time() * 1000))
+
+    def failed(self, op, name, message):
+        if op == "list":
+            self.listing = False
+        self.busy.pop(name or "", None)
+        if self.auth and self.auth["name"] == name:
+            self.auth = None
+        self.report(error=message or "MCP request failed")
+
+    def signing_in(self, name, url, reconnect=False):
+        self.busy.pop(name, None)
+        self.auth = dict(name=name, url=url, token=str(uuid.uuid4()), started=time.monotonic(), reconnect=reconnect)
+        self.polled = time.monotonic()
+        self.report()
+
+    def due(self):
+        """Whether to look at the servers again: a sign-in is waiting, or a server is still connecting."""
+        if self.auth and time.monotonic() - self.auth["started"] > AUTH_LIMIT:
+            self.auth = None
+            self.report()
+        waiting = self.auth or any(s["status"] == "pending" for s in self.servers or ())
+        if waiting and not self.listing and time.monotonic() - self.polled > MCP_POLL:
+            self.polled = time.monotonic()
+            return True
+        return False
+
+    def waiting(self):
+        """Whether the process must stay up for the panel: an answer or a sign-in is still to come."""
+        return bool(self.busy or self.auth)
+
+
+def by_name(servers):
+    return sorted(servers, key=lambda s: s["name"].lower())
+
+
+def claude_servers(reply):
+    """The panel's server rows from Claude's mcp_status."""
+    servers = []
+    for s in reply.get("mcpServers") or []:
+        kind = (s.get("config") or {}).get("type") or s.get("transport") or ""
+        status = s.get("status") if s.get("status") in MCP_STATUSES else "pending"
+        oauth = kind in ("http", "sse", "claudeai-proxy")
+        servers.append(dict(name=s["name"], status=status, tools=len(s.get("tools") or []), toggle=True,
+                            auth="signin" if status == "needs-auth" else "reauth" if oauth and status != "disabled" else None,
+                            source=s.get("scope") or "", error=s.get("error") or ""))
+    return by_name(servers)
+
+
+def codex_config(result):
+    """{name: config} of Codex's MCP servers as configured for the folder, and {name: (scope, the file defining it)}."""
+    servers = (result.get("config") or {}).get("mcp_servers") or {}
+    files = {}
+    for key, origin in (result.get("origins") or {}).items():
+        parts = key.split(".")
+        if parts[0] != "mcp_servers" or len(parts) < 3 or parts[1] in files:
+            continue
+        source = (origin or {}).get("name") or {}
+        if source.get("type") == "user" and source.get("file"):
+            files[parts[1]] = ("user", source["file"])
+        elif source.get("type") == "project" and source.get("dotCodexFolder"):
+            files[parts[1]] = ("project", os.path.join(source["dotCodexFolder"], "config.toml"))
+    return servers, files
+
+
+CODEX_STATUS = {"connected":"connected", "starting":"pending", "authenticationRequired":"needs-auth", "failed":"failed",
+                "cancelled":"failed", "disabled":"disabled"}
+
+
+def codex_servers(data, config, files):
+    """The panel's server rows from mcpServerStatus/list (enabled servers only) and the config (the disabled ones).
+    A server outside the config files (Codex's own codex_apps) can't be turned off here."""
+    servers, seen = [], set()
+    for s in data:
+        seen.add(s["name"])
+        auth = s.get("authStatus")
+        status = CODEX_STATUS.get(s.get("runtimeStatus")) or (
+            "failed" if s.get("toolsError") else "needs-auth" if auth == "notLoggedIn" else "connected")
+        if (config.get(s["name"]) or {}).get("enabled") is False:
+            status = "disabled"
+        servers.append(dict(name=s["name"], status=status, tools=len(s.get("tools") or {}), toggle=s["name"] in files,
+                            auth="signin" if auth == "notLoggedIn" or status == "needs-auth" else "reauth" if auth == "oAuth" else None,
+                            source=files.get(s["name"], ("built-in",))[0], error=s.get("toolsError") or ""))
+    for name, conf in config.items():
+        if name not in seen and (conf or {}).get("enabled") is False:
+            servers.append(dict(name=name, status="disabled", tools=0, toggle=name in files, auth=None,
+                                source=files.get(name, ("user",))[0], error=""))
+    return by_name(servers)
+
 
 def title_brief(chat):
     """What a chat's title is made from: the user's first message, which usually frames the work, and the latest
@@ -536,9 +751,10 @@ def claude_session(chat, port):
     args, checkpoint = claude_args(chat)
     applied = {key: chat["options"].get(key) for key in ("model", "effort", "permission")}
     cwd = chat["cwd"]
-    state = dict(running=False, states=False, forked=bool(checkpoint), note=None)
+    state = dict(running=False, states=False, forked=bool(checkpoint), note=None, turns=0)
     # Tasks the agent left running past its turn (background shells and agents), by task id.
     background = {}
+    mcp = McpPanel(port)
 
     # session_state_changed (idle/running) is the CLI's own signal that a turn is over, or that it started one by
     # itself (a background task reported back).
@@ -564,6 +780,7 @@ def claude_session(chat, port):
             send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
                   "session_id":chat["native"] or ""})
             state["running"] = True
+            state["turns"] += 1
             # Print mode never titles the session on its own: ask for a title from what the user said so far, on the
             # first turn and every few after it, then set it with rename_session. That writes it to the transcript,
             # where the bridge picks it up like a /rename.
@@ -577,14 +794,55 @@ def claude_session(chat, port):
             chat = port.pending()
             if not chat:
                 return None
-            if chat["options"].get("effort") != applied["effort"]:
+            if chat["options"].get("effort") != applied["effort"] or chat["agent"] != "claude":
+                return "respawn"
+            # A process started for the MCP panel, before this turn existed, may resume or fork the wrong session.
+            if not state["turns"] and claude_args(chat)[0] != args:
                 return "respawn"
             chat = port.claim(chat)
             if chat:
                 begin(chat)
             return None
 
+        def mcp_control(op, name=None, **request):
+            control(request, "mcp:%d" % mcp.track(op, name))
+
+        def mcp_housekeeping():
+            """The MCP panel's requests, mid-turn too; every change is followed by a fresh server list."""
+            for r in mcp.requests():
+                name = r.get("name")
+                if r["op"] == "toggle":
+                    mcp_control("toggle", name, subtype="mcp_toggle", serverName=name, enabled=r["enabled"])
+                elif r["op"] == "reconnect":
+                    mcp_control("reconnect", name, subtype="mcp_reconnect", serverName=name)
+                elif r["op"] == "auth":
+                    mcp_control("auth", name, subtype="mcp_authenticate", serverName=name)
+                else:
+                    mcp_control("list", subtype="mcp_status")
+            if mcp.due():
+                # A claude.ai connector's sign-in ends in the browser, not at the CLI: reconnecting picks it up.
+                if mcp.auth and mcp.auth["reconnect"]:
+                    mcp_control("reconnect", mcp.auth["name"], subtype="mcp_reconnect", serverName=mcp.auth["name"])
+                else:
+                    mcp_control("list", subtype="mcp_status")
+
+        def mcp_reply(reply):
+            ident = reply["request_id"].removeprefix("mcp:")
+            op, name = mcp.take(int(ident) if ident.isdigit() else None)
+            if op is None:
+                return
+            if reply.get("subtype") != "success":
+                mcp.failed(op, name, reply.get("error"))
+            elif op == "list":
+                mcp.listed(claude_servers(reply.get("response") or {}), name)
+            elif op == "auth" and (reply.get("response") or {}).get("authUrl"):
+                found = reply["response"]
+                mcp.signing_in(name, found["authUrl"], reconnect=found.get("callbackExpected") is False)
+            else:
+                mcp_control("list", name, subtype="mcp_status")
+
         def housekeeping():
+            mcp_housekeeping()
             if port.interrupted():
                 if state["running"]:
                     control({"subtype":"interrupt"})
@@ -597,7 +855,7 @@ def claude_session(chat, port):
                     control({"subtype":"stop_task", "task_id":task})
             if not state["running"] and take() == "respawn":
                 return "respawn"
-            return "idle" if port.idle(state["running"] or background) else None
+            return "idle" if port.idle(state["running"] or background or mcp.waiting()) else None
 
         def turn_over():
             state["running"] = False
@@ -731,6 +989,8 @@ def claude_session(chat, port):
                 text = suggestion_text(event.get("suggestion"))
                 if text and not state["running"] and port.turn is None:
                     port.update("suggestion", text)
+            elif kind == "control_response" and str(event["response"].get("request_id")).startswith("mcp:"):
+                mcp_reply(event["response"])
             elif kind == "control_response" and event["response"].get("request_id") == "context":
                 reply = event["response"]
                 if reply.get("subtype") == "success":
