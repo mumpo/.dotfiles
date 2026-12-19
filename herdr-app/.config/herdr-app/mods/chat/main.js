@@ -171,7 +171,9 @@ export default class Chat extends View {
   init(_, cx) {
     // Tab is a window-level "focus next" binding that fires before on_key_down, so it needs its own action.
     cx.bind_keys([{keystroke: "tab", action: "chat.complete", context: "ChatComposer"},
-      {keystroke: "shift-tab", action: "chat.cycleMode", context: "ChatComposer"}]);
+      {keystroke: "shift-tab", action: "chat.cycleMode", context: "ChatComposer"},
+      // A focused field's own cut binding beats keys.json, so Cmd+X there needs its own action too.
+      {keystroke: "cmd-x", action: "chat.cutOrClose", context: "ChatComposer > Input"}]);
     const p = props() || {};
     this.cwd = p.cwd || focused()?.cwd || home();
     this.space = p.space || focused()?.space;
@@ -211,6 +213,7 @@ export default class Chat extends View {
     this.sessionScroll = ScrollHandle.new();
     this.sessionSearch.on("change", (_, cx) => this.loadSessions(cx, 140));
     this.sessionSearch.on("submit", (_, cx) => this.openSession(cx));
+    for (const s of [this.modelSearch, this.denyNote, ...this.others, this.sessionSearch]) this.trackField(s);
     this.scroll = ScrollHandle.new();
     // The /mcp panel: open or not, ops clicked here (name → {op, at}), the row under the pointer, and the server
     // whose sign-in this view asked for (its page opens once the agent hands over the URL).
@@ -822,6 +825,20 @@ export default class Chat extends View {
     cx.notify();
   }
 
+  trackField(s) {
+    s.on("focus", () => { this.field = s; });
+    s.on("blur", () => { if (this.field === s) this.field = null; });
+  }
+  // Cmd+X in a field: cut the selection, or close the tab like everywhere else.
+  cutOrClose(cx) {
+    const s = this.field, sel = s?.selected_range();
+    if (sel && sel.start !== sel.end) {
+      cx.write_to_clipboard(s.value().slice(Math.min(sel.start, sel.end), Math.max(sel.start, sel.end)));
+      s.replace("");
+      return;
+    }
+    if (this.tab) run("tab.close", {id: this.tab});
+  }
   newInput(placeholder) {
     const input = TextareaState.new({rows:2, placeholder});
     input.set_auto_grow(2, 8);
@@ -829,8 +846,8 @@ export default class Chat extends View {
   }
   wireInput(input) {
     input.on("change", (_, cx) => this.suggest(cx));
-    input.on("focus", (_, cx) => { this.composerFocused = true; cx.notify(); });
-    input.on("blur", (_, cx) => { this.composerFocused = false; cx.notify(); });
+    input.on("focus", (_, cx) => { this.composerFocused = true; this.field = input; cx.notify(); });
+    input.on("blur", (_, cx) => { this.composerFocused = false; if (this.field === input) this.field = null; cx.notify(); });
     input.on("submit", (e, cx) => {
       // Shift+Enter: the textarea has already inserted the newline itself.
       if (e.shift) return;
@@ -1521,6 +1538,7 @@ export default class Chat extends View {
       .key_context("ChatComposer")
       .on_action("chat.complete", (_e, cx) => { this.complete(cx); cx.notify(); })
       .on_action("chat.cycleMode", (_e, cx) => this.cycleMode(cx))
+      .on_action("chat.cutOrClose", (_e, cx) => this.cutOrClose(cx))
       .on_key_down((e,cx) => this.menuKey(e, cx))
       .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
