@@ -1,5 +1,5 @@
 import { View, div, image, svg } from "gpui-kit";
-import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, Popover, Popup, HoverCard, h_flex, v_flex } from "gpui-base";
+import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, EditorState, Editor, Popover, Popup, HoverCard, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pickFiles,
   nextCommand, playSound, props, run, setShared, settings, shared, spaces, theme, window } from "herdr";
 
@@ -48,6 +48,11 @@ function button(label, fn, id = label) {
 }
 
 const OUTPUT_LINES = 14;
+// Fenced code: the code view's names for fence tags it doesn't know (it reads TS/TSX well enough as JS),
+// and its text size; its rows are 1.6× that, which sizes each block to its lines.
+const FENCE_LANG = { ts:"js", tsx:"js", jsx:"js", mjs:"js", cjs:"js", mts:"js", cts:"js", typescript:"js",
+  shell:"bash", console:"bash", shellscript:"bash", yml:"yaml", toml:"yaml", jsonc:"json" };
+const CODE_SIZE = 13;
 
 const ago = seconds => {
   const s = Math.max(0, Date.now() / 1000 - seconds);
@@ -216,6 +221,11 @@ export default class Chat extends View {
     // The subagent drawer: {msg, id} of the Agent call it shows, null while closed.
     this.drawer = null;
     this.drawerScroll = ScrollHandle.new();
+    // Code views of the fenced blocks, by block id. EditorState can't be made during render, so a render
+    // lists the blocks it drew (codeNext) and a timer right after it makes the missing ones and frees the rest.
+    this.code = new Map();
+    this.codeWanted = new Map();
+    this.codeNext = null;
     // Following the tail, or free (the user scrolled away); unread = replies arrived while free.
     this.follow = true; this.unread = false; this.seen = "";
     if (checking()) return;
@@ -1141,12 +1151,12 @@ export default class Chat extends View {
     // A Claude tool is pending until its result; Codex items carry no result id, so the position decides.
     const pending = tool => tool.type === "tool_use" || tool.type === "tool_result" ? !tool.tool_use_id : true;
     const markdown = (s, id) => {
-      // Preserve whole Markdown blocks for the native renderer; add copy buttons at fenced blocks.
+      // Preserve whole Markdown blocks for the native renderer; fenced blocks get a code view with a copy button.
       s.split(/(^`{3,}[^\n]*\n[\s\S]*?^`{3,}[ \t]*(?=\n|$))/gm).forEach((part, j) => {
         if (!part.trim()) return;
+        if (j % 2) { box.child(this.codeBlock("code-" + id + "-" + j, part)); return; }
         box.child(TextView.markdown("msg-" + id + "-" + j, part).font_family(FONT).raw_html(false).selectable(true)
           .on_link_click((url,cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }));
-        if (j % 2) box.child(button("Copy code", cx => cx.write_to_clipboard(part.replace(/^[^\n]*\n/, "").replace(/\n?`{3,}[ \t]*$/, "")), "copy-" + id + "-" + j));
       });
     };
     let from = 0;
@@ -1163,6 +1173,47 @@ export default class Chat extends View {
     // Codex proposes the plan as an item, not a tool call: its approval comes at the end of the turn.
     if (m.plan && !groups.some(g => g.plan)) box.child(this.planCard(m.plan, key + "-end"));
     return box;
+  }
+  // A fenced block: a read-only code view highlighted by the fence's language, a copy button in its corner.
+  // Until its view exists (the frame after it first shows) the code shows as plain text in the same box.
+  codeBlock(id, fence) {
+    const t = theme(), mono = monoFamily(settings().font_family);
+    const tag = fence.match(/^`{3,}[ \t]*([^\s`]*)/)[1].toLowerCase();
+    const code = fence.replace(/^[^\n]*\n/, "").replace(/\n?`{3,}[ \t]*$/, "");
+    const language = FENCE_LANG[tag] ?? (tag || "text");
+    this.codeWanted.set(id, {language, value: code});
+    const have = this.code.get(id);
+    const view = have && have.language === language && have.value === code ? Editor.new(have.state).size_full()
+      : v_flex().font_family(mono).font_weight(400).text_size(CODE_SIZE)
+        .children(code.split("\n").map(l => div().h(CODE_SIZE * 1.6).flex_none().whitespace_nowrap().child(l)));
+    return div().id(id).relative().w_full().flex_none().rounded(10).border_1().border_color(t.border).bg(t.chrome)
+      .pl(14).pr(40).py(10).overflow_hidden()
+      .child(div().w_full().h(code.split("\n").length * CODE_SIZE * 1.6).child(view))
+      .child(div().id(id + "-copy").absolute().top(6).right(6).p(4).rounded(6).cursor_pointer().text_color(t.dim)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Copy")
+        .on_click((_, cx) => { cx.stop_propagation(); cx.write_to_clipboard(code); })
+        .child(svg("mods/chat/copy.svg").size(14)));
+  }
+  // After a render: make the code views it lacked, free the ones it didn't draw. One timer at a time, working
+  // from the latest render's list, so a view the frame on screen draws is never freed.
+  syncCode(cx) {
+    const wanted = this.codeWanted;
+    this.codeWanted = new Map();
+    const same = (c, w) => c && w && c.language === w.language && c.value === w.value;
+    if (wanted.size === this.code.size && [...wanted].every(([id, w]) => same(this.code.get(id), w))) return;
+    const pending = this.codeNext;
+    this.codeNext = wanted;
+    if (pending) return;
+    cx.timer.after(0, cx => {
+      const next = this.codeNext, t = theme(), font_family = monoFamily(settings().font_family);
+      this.codeNext = null;
+      for (const [id, c] of this.code) if (!same(c, next.get(id))) { c.state.release(); this.code.delete(id); }
+      for (const [id, w] of next) if (!this.code.has(id)) this.code.set(id, {...w, state: EditorState.new({
+        language: w.language, value: w.value, readonly: true, line_numbers: false, folding: false,
+        font_family, font_size: CODE_SIZE,
+        syntax: {keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6}})});
+      cx.notify();
+    });
   }
   // The status mark after a subagent's name: a spinner while it works, a check once done.
   agentMark(state) {
@@ -1464,7 +1515,7 @@ export default class Chat extends View {
     if (m.role === "assistant" && this.chat.job && i === this.chat.messages.length - 1) return box;
     return box.child(row);
   }
-  render() {
+  render(cx) {
     const t = theme(), c = this.chat;
     const root = v_flex().size_full().min_h(0).font_family(FONT).bg(t.background).text_color(t.foreground).text_size(14)
       .key_context("ChatComposer")
@@ -1841,6 +1892,7 @@ export default class Chat extends View {
     const drawer = this.drawer && this.drawerView(t);
     if (this.drawer && !drawer) this.drawer = null;
     if (drawer) root.relative().child(drawer);
+    this.syncCode(cx);
     return this.sessions ? root.relative().child(this.sessionsModal(t)) : root;
   }
 }
