@@ -34,6 +34,14 @@ export function fileTree(files) {
   return shape(root, "");
 }
 
+// The files in the tree's order, top to bottom, so the diff lists them as the tree does.
+export function treeOrder(files) {
+  const out = [];
+  const walk = (nodes) => { for (const n of nodes) n.kind === "dir" ? walk(n.children) : out.push(n.f); };
+  walk(fileTree(files));
+  return out;
+}
+
 // The rows shown: every node with its depth, a folded folder's children left out.
 export function treeRows(nodes, folded, depth = 0, out = []) {
   for (const n of nodes) {

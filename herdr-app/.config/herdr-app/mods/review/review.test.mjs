@@ -320,3 +320,9 @@ test("file tree: folders first, single-folder chains joined, folds hide children
   assert.deepEqual(rows([]), ["docs/guide", "  x.md", "src", "  app", "    util", "      a.js", "    main.js", "  b.js", "README.md"]);
   assert.deepEqual(rows(["src/app"]), ["docs/guide", "  x.md", "src", "  app", "  b.js", "README.md"]);
 });
+
+test("file tree order: the diff lists files as the tree shows them", async () => {
+  const { treeOrder } = await import("./tree.js");
+  const files = ["src/app/main.js", "src/app/util/a.js", "README.md", "src/b.js", "docs/guide/x.md"].map((path) => ({ path }));
+  assert.deepEqual(treeOrder(files).map((f) => f.path), ["docs/guide/x.md", "src/app/util/a.js", "src/app/main.js", "src/b.js", "README.md"]);
+});

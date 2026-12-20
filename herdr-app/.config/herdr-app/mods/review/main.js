@@ -37,7 +37,7 @@ import { byteCol, clampCol, firstChange, nearestAt, otherSide, resolve, step, st
 import * as ed from "./edit.js";
 import { formatComments, where } from "./format.js";
 import { compile, markSpans, matchItems, nextMatch } from "./search.js";
-import { fileTree, treeRows } from "./tree.js";
+import { fileTree, treeOrder, treeRows } from "./tree.js";
 
 const ICON = "mods/review";
 const UI = "Inter Variable";
@@ -332,10 +332,10 @@ export default class Review extends View {
         this.cmp = cmp;
         this.branch = branch;
         // A file with edits not written yet keeps what's on screen.
-        this.files = cmp.files.map((f) => {
+        this.files = treeOrder(cmp.files.map((f) => {
           const old = before.get(f.path), e = this.buffers.get(f.path);
           return old && e && (e.dirty || e.writing) ? old : this.prepare(f, old);
-        });
+        }));
         this.error = null;
       } catch (e) {
         if (gen !== this.gen) return;
