@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Task state machine for agent work: one JSON file per task, transitions validated here.
+
+States: spec -> implement -> review -> pr_draft -> ci -> deploy -> proof_plan -> proof_run -> ready -> done.
+Gated states wait for the user (`task approve`); autonomous states keep the session going (Stop hook).
+"""
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+ROOT = Path(os.environ.get("TASK_STATE_DIR") or Path.home() / ".claude" / "task-state")
+# How agents call this script: not on PATH, and `task` would clash with go-task.
+CLI = "~/.claude/bin/task"
+
+EDGES = {
+    "spec": ["implement"],
+    "implement": ["review"],
+    "review": ["pr_draft"],
+    "pr_draft": ["ci"],
+    "ci": ["deploy"],
+    "deploy": ["proof_plan"],
+    "proof_plan": ["proof_run"],
+    "proof_run": ["ready"],
+    "ready": ["done"],
+    "done": [],
+    "abandoned": [],
+}
+# Gated state -> where `task approve` takes it. Only the user's explicit approval moves a task out of these.
+GATED = {"spec": "implement", "proof_plan": "proof_run", "ready": "done"}
+# The session keeps working in these until it advances, goes back to implement, or runs `task block`.
+AUTONOMOUS = {"review", "pr_draft", "ci", "deploy", "proof_run"}
+TERMINAL = {"done", "abandoned"}
+# Stops in an autonomous state without any transition before the hook lets the session stop anyway.
+STALL_LIMIT = 8
+
+SKILL = {
+    "spec": "task-implement", "implement": "task-implement",
+    "review": "task-ship", "pr_draft": "task-ship", "ci": "task-ship",
+    "deploy": "task-prove", "proof_plan": "task-prove", "proof_run": "task-prove", "ready": "task-prove",
+}
+NEXT = {
+    "spec": "Agree the spec/plan with the user. When they approve it, run `task approve`.",
+    "implement": "Implement and iterate with the user. When they say it's ready to ship, run `task state review`.",
+    "review": "Review the diff against the base branch (code-review, then simplify) and fix important findings. "
+              "Then commit and run `task state pr_draft`.",
+    "pr_draft": "Push the branch and open a draft PR (pr-creator agent). Then run `task state ci`.",
+    "ci": "Watch the PR checks (`gh pr checks --watch`). Failing: fix it here if small, else `task state implement --note`. "
+          "All green: `task state deploy`.",
+    "deploy": "Deploy the PR's built image to the dev environment as the project's instructions say. "
+              "Healthy: `task state proof_plan`.",
+    "proof_plan": "Write proof cases from the spec to `$(task path)/cases.md`, show them to the user and wait. "
+                  "When they approve, run `task approve`.",
+    "proof_run": "Run every case in cases.md against dev; save evidence under `$(task path)/evidence/`. "
+                 "All pass: `task state ready`. A failure: `task state implement --note \"<what failed>\"`.",
+    "ready": "Summarise the PR, the deploy and the evidence for the user and wait for them to merge. "
+             "Merged: `task approve`.",
+    "done": "Nothing left.",
+    "abandoned": "Nothing left.",
+}
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def die(msg, code=1):
+    print(f"task: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def git(cwd, *args):
+    r = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:48] or "task"
+
+
+def task_file(task_id):
+    return ROOT / task_id / "task.json"
+
+
+def load(task_id):
+    f = task_file(task_id)
+    if not f.exists():
+        die(f"no task {task_id!r}")
+    return json.loads(f.read_text())
+
+
+def save(task):
+    f = task_file(task["id"])
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(task, indent=2) + "\n")
+    tmp.replace(f)
+
+
+@contextmanager
+def locked(task_id):
+    lock = ROOT / task_id / ".lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        task = load(task_id)
+        yield task
+        save(task)
+
+
+def all_tasks():
+    for f in sorted(ROOT.glob("*/task.json")):
+        try:
+            yield json.loads(f.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+
+
+def resolve(task_id=None, cwd=None):
+    """The task named, else $TASK_ID, else the live task with a member worktree containing cwd."""
+    task_id = task_id or os.environ.get("TASK_ID")
+    if task_id:
+        return task_id
+    found = find_for(cwd or os.getcwd())
+    if not found:
+        die("no task for this folder (pass --id, or start one with `task new`)")
+    return found["id"]
+
+
+def find_for(cwd):
+    cwd = os.path.realpath(cwd)
+    best = None
+    for t in all_tasks():
+        if t["state"] in TERMINAL:
+            continue
+        for m in t["members"]:
+            wt = os.path.realpath(m["worktree"])
+            if (cwd == wt or cwd.startswith(wt + os.sep)) and (not best or len(wt) > best[0]):
+                best = (len(wt), t)
+    return best[1] if best else None
+
+
+def transition(task, to, note=None, forced=False):
+    entry = {"at": now(), "from": task["state"], "to": to}
+    if note:
+        entry["note"] = note
+    if forced:
+        entry["forced"] = True
+    task["history"].append(entry)
+    task["state"] = to
+    task["blocked"] = None
+    task["stall"] = None
+
+
+def guide(task):
+    s = task["state"]
+    skill = f" (skill: {SKILL[s]})" if s in SKILL else ""
+    text = NEXT[s].replace("`task ", f"`{CLI} ").replace("$(task ", f"$({CLI} ")
+    return f"[{task['id']}] {s}{skill}: {text}"
+
+
+def member(task):
+    return task["members"][0]
+
+
+def check_entry(task, to):
+    """Preconditions for entering a state; returns an error message or None."""
+    m = member(task)
+    if to == "ci":
+        r = subprocess.run(["gh", "pr", "view", m["branch"], "--json", "number,url,isDraft,state"],
+                           cwd=m["worktree"], capture_output=True, text=True)
+        if r.returncode != 0:
+            return f"no PR for branch {m['branch']}: open the draft PR first"
+        m["pr"] = json.loads(r.stdout)
+    if to == "deploy":
+        r = subprocess.run(["gh", "pr", "checks", m["branch"]], cwd=m["worktree"], capture_output=True, text=True)
+        if r.returncode != 0:
+            status = "still pending" if r.returncode == 8 else "failing"
+            return f"PR checks are {status}:\n{r.stdout.strip()}"
+    if to == "ready":
+        ev = ROOT / task["id"] / "evidence"
+        if not ev.is_dir() or not any(ev.iterdir()):
+            return f"no evidence in {ev}"
+    return None
+
+
+def cmd_new(a):
+    cwd = os.path.realpath(a.cwd)
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    if not top:
+        die(f"{cwd} is not in a git worktree")
+    branch = git(top, "symbolic-ref", "-q", "--short", "HEAD")
+    if not branch:
+        die("detached HEAD: check out the task's branch first")
+    existing = find_for(top)
+    if existing:
+        die(f"this worktree already belongs to task {existing['id']!r}")
+    base = a.base or (git(top, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD") or "origin/main").split("/", 1)[-1]
+    task_id = a.id or slug(branch)
+    if task_file(task_id).exists():
+        die(f"task {task_id!r} already exists")
+    task = {
+        "id": task_id, "title": a.title, "created": now(), "state": a.state,
+        "members": [{"name": "main", "worktree": top, "branch": branch, "base": base, "pr": None}],
+        "blocked": None, "stall": None,
+        "history": [{"at": now(), "from": None, "to": a.state}],
+    }
+    save(task)
+    print(guide(task))
+
+
+def cmd_show(a):
+    task = load(resolve(a.id))
+    if a.json:
+        print(json.dumps(task, indent=2))
+        return
+    m = member(task)
+    print(f"{task['id']}: {task['title']}")
+    print(f"  state    {task['state']}{'  (gated: waiting for the user)' if task['state'] in GATED else ''}")
+    print(f"  branch   {m['branch']} -> {m['base']}  ({m['worktree']})")
+    if m.get("pr"):
+        print(f"  pr       {m['pr']['url']}")
+    if task["blocked"]:
+        print(f"  blocked  {task['blocked']['reason']}")
+    print(f"  dir      {ROOT / task['id']}")
+    print(guide(task))
+
+
+def cmd_list(a):
+    for t in all_tasks():
+        if t["state"] in TERMINAL and not a.all:
+            continue
+        print(f"{t['id']:<32} {t['state']:<11} {t['title']}")
+
+
+def cmd_state(a):
+    with locked(resolve(a.id)) as task:
+        cur, to = task["state"], a.next
+        if cur in TERMINAL:
+            die(f"task is {cur}")
+        if to == cur:
+            die(f"already in {cur}")
+        backwards = to == "implement" and cur not in ("spec", "implement")
+        if to == "abandoned" or backwards:
+            if not a.note:
+                die(f"going to {to} needs --note with the reason")
+        elif cur in GATED:
+            die(f"{cur} is gated: only `task approve`, after the user explicitly approves, moves it forward")
+        elif to not in EDGES[cur]:
+            die(f"can't go {cur} -> {to}; next is {', '.join(EDGES[cur]) or 'nothing'}")
+        else:
+            err = check_entry(task, to)
+            if err and not a.force:
+                die(err)
+            if err:
+                a.note = f"{a.note or ''} [forced past: {err.splitlines()[0]}]".strip()
+        transition(task, to, a.note, forced=bool(a.force))
+        print(guide(task))
+
+
+def cmd_approve(a):
+    with locked(resolve(a.id)) as task:
+        cur = task["state"]
+        if cur not in GATED:
+            die(f"{cur} isn't waiting for approval")
+        if cur == "proof_plan" and not (ROOT / task["id"] / "cases.md").exists():
+            die(f"write {ROOT / task['id'] / 'cases.md'} first")
+        transition(task, GATED[cur], a.note or "approved by the user")
+        print(guide(task))
+
+
+def cmd_block(a):
+    with locked(resolve(a.id)) as task:
+        task["blocked"] = {"reason": a.reason, "at": now(), "state": task["state"]}
+        print(f"[{task['id']}] blocked in {task['state']}: {a.reason}")
+
+
+def cmd_unblock(a):
+    with locked(resolve(a.id)) as task:
+        task["blocked"] = None
+        task["stall"] = None
+        print(guide(task))
+
+
+def cmd_path(a):
+    print(ROOT / resolve(a.id))
+
+
+def cmd_hook_stop(_a):
+    """Claude Code Stop hook: keep the session going while its task is in an autonomous state."""
+    try:
+        event = json.load(sys.stdin)
+    except json.JSONDecodeError:
+        return
+    found = find_for(event.get("cwd") or os.getcwd())
+    if not found or found["state"] not in AUTONOMOUS or found["blocked"]:
+        return
+    with locked(found["id"]) as task:
+        if task["state"] not in AUTONOMOUS or task["blocked"]:
+            return
+        mark = {"state": task["state"], "hist": len(task["history"])}
+        stall = task.get("stall") or {}
+        count = stall.get("count", 0) + 1 if {k: stall.get(k) for k in mark} == mark else 1
+        if count > STALL_LIMIT:
+            task["blocked"] = {"reason": f"stalled: {STALL_LIMIT} stops in {task['state']} without progress",
+                               "at": now(), "state": task["state"]}
+            return
+        task["stall"] = {**mark, "count": count}
+        reason = (f"{guide(task)}\nIf only the user can unblock this, run `{CLI} block \"<why>\"` "
+                  f"and tell them why. Otherwise keep going.")
+    print(json.dumps({"decision": "block", "reason": reason}))
+
+
+def main():
+    p = argparse.ArgumentParser(prog="task", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, help_text, with_id=True):
+        sp = sub.add_parser(name, help=help_text)
+        if with_id:
+            sp.add_argument("--id", help="task id (default: $TASK_ID, else the task of this worktree)")
+        sp.set_defaults(fn=fn)
+        return sp
+
+    sp = add("new", cmd_new, "start a task for the current worktree", with_id=False)
+    sp.add_argument("title")
+    sp.add_argument("--id")
+    sp.add_argument("--base", help="PR base branch (default: origin's HEAD)")
+    sp.add_argument("--cwd", default=".")
+    sp.add_argument("--state", default="spec", choices=["spec", "implement"])
+
+    sp = add("show", cmd_show, "the task, its state and what to do next")
+    sp.add_argument("--json", action="store_true")
+
+    sp = add("list", cmd_list, "live tasks", with_id=False)
+    sp.add_argument("--all", action="store_true", help="include done and abandoned")
+
+    sp = add("state", cmd_state, "move to the next state (or back to implement / abandoned with --note)")
+    sp.add_argument("next", choices=list(EDGES))
+    sp.add_argument("--note")
+    sp.add_argument("--force", action="store_true", help="skip the entry checks (recorded in history)")
+
+    sp = add("approve", cmd_approve, "the user approved: leave the gated state")
+    sp.add_argument("--note")
+
+    sp = add("block", cmd_block, "stop auto-continuing until unblocked or the state changes")
+    sp.add_argument("reason")
+
+    add("unblock", cmd_unblock, "resume auto-continuing")
+    add("path", cmd_path, "the task's folder (cases.md, evidence/)")
+    add("hook-stop", cmd_hook_stop, "Claude Code Stop hook (reads the event on stdin)", with_id=False)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

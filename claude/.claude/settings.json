@@ -93,6 +93,15 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -x \"$HOME/.claude/bin/task\" ] && \"$HOME/.claude/bin/task\" hook-stop || true",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SubagentStop": [

@@ -12,6 +12,10 @@ claude/.claude/*
 !claude/.claude/skills/
 claude/.claude/skills/*
 !claude/.claude/skills/review-comments/
+!claude/.claude/skills/task-implement/
+!claude/.claude/skills/task-ship/
+!claude/.claude/skills/task-prove/
+!claude/.claude/bin/
 
 # Claude Code worktrees created inside this repo
 /.claude/
