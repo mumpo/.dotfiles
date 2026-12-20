@@ -535,6 +535,12 @@ export default class Review extends View {
     return this.splitView ?? true;
   }
 
+  // Whether a file shows split: an added or deleted file has nothing on the
+  // other side, so it's always unified.
+  splitFor(f) {
+    return this.split() && f?.status !== "A" && f?.status !== "D";
+  }
+
   changed(cx) {
     this.dirty = true;
     this.flush(cx);
@@ -1609,11 +1615,12 @@ export default class Review extends View {
     const maxLine = shown.reduce((m, f) => Math.max(m, f.maxLine ?? 1, f.newLines?.length ?? 0), 1);
     this.numW = Math.max(36, String(maxLine).length * this.cell + 18);
     const inner = W - 2 * PAD - 2;
-    const codeW = split ? (inner - 1) / 2 - this.numW - MARK : inner - 2 * this.numW - MARK;
-    this.cols = Math.max(12, Math.floor((codeW - 8) / this.cell) - 1);
+    const fit = (codeW) => Math.max(12, Math.floor((codeW - 8) / this.cell) - 1);
+    this.colsUnified = fit(inner - 2 * this.numW - MARK);
+    this.cols = split ? fit((inner - 1) / 2 - this.numW - MARK) : this.colsUnified;
     const cache = this.fileItems ?? new Map();
     const fresh = new Map();
-    const view = `${split}|${W}|${this.cell}|${this.cols}|${JSON.stringify([...this.forced])}`;
+    const view = `${split}|${W}|${this.cell}|${this.cols}|${this.colsUnified}|${JSON.stringify([...this.forced])}`;
     shown.forEach((f, fi) => {
       const open = this.isOpen(f, viewed);
       const mine = byPath.get(f.path) ?? [];
@@ -1626,7 +1633,7 @@ export default class Review extends View {
         return;
       }
       const at = items.length;
-      this.fileBody(f, fi, open, mine, split, W, items);
+      this.fileBody(f, fi, open, mine, this.splitFor(f), W, items);
       fresh.set(f.path, { key, items: items.slice(at) });
     });
     this.fileItems = fresh;
@@ -1691,7 +1698,7 @@ export default class Review extends View {
   pushRows(body, f, fi, rows, split, mine, placed, W) {
     const c = this.composer;
     // A row is as tall as its longest wrapped side.
-    const wrap = (r) => (r ? wrapPoints(expandTabs(r.text), this.cols) : [0]);
+    const wrap = (r) => (r ? wrapPoints(expandTabs(r.text), split ? this.cols : this.colsUnified) : [0]);
     const lineItems = split
       ? pairRows(rows).map((p) => {
         const wl = wrap(p.l), wr = p.r === p.l ? wl : wrap(p.r);
@@ -2420,7 +2427,7 @@ export default class Review extends View {
   hunkRow(it, t) {
     const { hunk: h, f, hi } = it;
     const can = it.hidden > 0;
-    const gutter = this.split() ? this.numW : this.numW * 2;
+    const gutter = this.splitFor(f) ? this.numW : this.numW * 2;
     const sel = can && this.selected(it);
     return this.sides(t, h_flex().size_full().bg(alpha(t.accent, sel ? "33" : "14")))
       .when(sel, (el) => el.border_1().border_color(this.caret))
@@ -2435,7 +2442,7 @@ export default class Review extends View {
   }
 
   tailRow(it, t) {
-    const gutter = this.split() ? this.numW : this.numW * 2;
+    const gutter = this.splitFor(it.f) ? this.numW : this.numW * 2;
     const sel = this.selected(it);
     return this.sides(t, h_flex().size_full().bg(alpha(t.accent, sel ? "33" : "14")))
       .when(sel, (el) => el.border_1().border_color(this.caret))
