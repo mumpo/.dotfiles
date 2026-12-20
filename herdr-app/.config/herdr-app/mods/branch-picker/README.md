@@ -1,7 +1,7 @@
 # Branch picker
 
 The `github` layout uses this mod as its status footer. Click the branch name
-or press **Cmd+Shift+B** to open its anchored Git menu.
+or press **Cmd+Alt+B** to open its anchored Git menu.
 
 Search branches, tags and actions. Use ↑/↓ or Ctrl+N/Ctrl+P to select.
 Enter folds or unfolds a category, opens a branch's actions, or activates the
