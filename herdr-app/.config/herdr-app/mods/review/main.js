@@ -18,7 +18,8 @@
 // next/previous file and stop on folds as a whole), ctrl-d/ctrl-u scroll
 // half a page, tab/shift-tab jump between files, z unfolds (or opens a
 // collapsed file), ctrl-c comments on the cursor's line, ctrl-h/ctrl-l
-// switch halves of a split diff (keys.json's `mod:review`), ctrl-o opens
+// switch halves of a split diff and ctrl-b shows or hides the file tree
+// (keys.json's `mod:review`), ctrl-o opens
 // the file in nvim in a new tab, ctrl-m toggles Viewed, ctrl-s sends the
 // comments (to the one chat in this checkout, else ctrl-n / ctrl-p / Enter
 // pick it from the list). `/` searches the
@@ -69,6 +70,7 @@ const KEYS = [
   ["ctrl-d  ctrl-u", "Half a page down / up"],
   ["tab  shift-tab", "Next / previous file"],
   ["ctrl-h  ctrl-l", "Old / new side, else the pane there"],
+  ["ctrl-b", "Show / hide the file tree"],
   ["w  b  e  0  ^  $", "Word / line motions"],
   ["gg  G", "First / last line"],
   ["i  a  I  A  o  O", "Insert (working tree only): esc to leave"],
@@ -237,6 +239,7 @@ export default class Review extends View {
         if (c === "focus") this.takeKeys();
         else if (c === "side-left") this.sideKey("old", cx);
         else if (c === "side-right") this.sideKey("new", cx);
+        else if (c === "toggle-tree") this.toggleTree(cx);
       }
     });
     cx.spawn(async (cx) => this.start(cx));

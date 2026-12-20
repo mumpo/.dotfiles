@@ -83,6 +83,7 @@
   "mod:review": {
     "ctrl-h": "review.side-left",
     "ctrl-l": "review.side-right",
+    "ctrl-b": "review.toggle-tree",
     "cmd-t": "pane-nav.new-tab"
   },
   "terminal": {
