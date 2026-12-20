@@ -15,6 +15,12 @@ function markSyncing(space, activity, on) {
   setShared(SYNCING, on ? { ...rest, [space]: { kind: activity, at: Date.now() } } : rest);
 }
 const GROUPS = [["Recent", null], ["Local", "local"], ["Remote", "remote"], ["Tags", "tag"]];
+// The space's first terminal with a folder, in any tab: the host's space.branch is null while a mod tab (Chat, Review) is shown.
+function terminal(space) {
+  const tabs = new Set(space.tabs.map(t => t.id));
+  return panes().find(p => tabs.has(p.tab) && p.cwd);
+}
+const branchOf = space => space && (space.branch || terminal(space)?.branch || null);
 const icon = (name, size = 14) => svg(`mods/branch-picker/${name}.svg`).size(size).flex_none();
 const PROGRESS = {
   pull: { label: "Pulling…", glyph: "down" },
@@ -77,8 +83,7 @@ export default class BranchPicker extends View {
   context() {
     const space = spaces().find(s => s.active);
     if (!space) return null;
-    const tabs = new Set(space.tabs.map(t => t.id));
-    const folder = panes().find(p => tabs.has(p.tab) && p.cwd)?.cwd || space.folder;
+    const folder = terminal(space)?.cwd || space.folder;
     return { space: space.id, folder, on: space.machine ?? null };
   }
 
@@ -258,7 +263,7 @@ export default class BranchPicker extends View {
     try {
       const head = await this.api.git(["symbolic-ref", "--quiet", "--short", "HEAD"], true);
       const label = head.code === 0 ? head.stdout.trim() : `Detached HEAD · ${(await this.api.git(["rev-parse", "--short", "HEAD"], true)).stdout.trim()}`;
-      this.label = { space: target?.space, stale: spaces().find(s => s.id === target?.space)?.branch, label };
+      this.label = { space: target?.space, stale: branchOf(spaces().find(s => s.id === target?.space)), label };
     } catch { this.label = null; }
   }
 
@@ -435,8 +440,9 @@ export default class BranchPicker extends View {
     const t = theme(), space = spaces().find(s => s.active), list = agents();
     // Space changes invalidate in-flight reads without retargeting an operation.
     if (this.open && this.target?.space !== space?.id) { this.open = false; this.generation++; }
-    if (this.label && (this.label.space !== space?.id || space.branch !== this.label.stale)) this.label = null;
-    const branchLabel = this.label?.label || space?.branch || "Git branches";
+    const current = branchOf(space);
+    if (this.label && (this.label.space !== space?.id || current !== this.label.stale)) this.label = null;
+    const branchLabel = this.label?.label || current || "Git branches";
     // A check also materializes the picker, which is otherwise deferred by Popover.
     if (checking()) return this.picker();
     const label = (name, text) => h_flex().gap(6).items_center().child(svg(`mods/workspace-chrome/${name}.svg`).size(13)).child(text);
