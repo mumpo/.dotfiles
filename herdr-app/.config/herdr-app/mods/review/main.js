@@ -19,7 +19,9 @@
 // half a page, tab/shift-tab jump between files, z unfolds (or opens a
 // collapsed file), ctrl-c comments on the cursor's line, ctrl-h/ctrl-l
 // switch halves of a split diff (keys.json's `mod:review`), ctrl-o opens
-// the file in nvim in a new tab, ctrl-m toggles Viewed. `/` searches the
+// the file in nvim in a new tab, ctrl-m toggles Viewed, ctrl-s sends the
+// comments (to the one chat in this checkout, else ctrl-n / ctrl-p / Enter
+// pick it from the list). `/` searches the
 // shown lines as nvim does (search.js): Enter highlights the matches and
 // goes to the next one, n / N move between them, Esc in the field clears it.
 
@@ -77,6 +79,7 @@ const KEYS = [
   ["↵  shift-↵", "Save the comment / new line"],
   ["ctrl-m", "Toggle Viewed, then the next file"],
   ["ctrl-o", "Open in nvim at the cursor"],
+  ["ctrl-s", "Send the comments (ctrl-n ctrl-p ↵ pick the chat)"],
   ["/", "Search (↵ to find, esc to clear)"],
   ["n  N", "Next / previous match"],
   ["r", "Refresh"],
@@ -164,6 +167,9 @@ export default class Review extends View {
     this.forced = new Set(); // large diffs loaded anyway
     this.limit = PAGE;
     this.menu = null; // "base" | "head" | "send"
+    this.sendSel = 0; // the send list's highlighted chat
+    this.sendScroll = ScrollHandle.new();
+    this.chatRoots = new Map(); // chat folder -> its git toplevel (null: none, undefined: looking)
     this.refs = null;
     this.composer = null; // {path, side, start, end, anchor, edit}
     this.cursor = null; // {path, key, i, side, want}
@@ -657,8 +663,11 @@ export default class Review extends View {
     return out.join("\n");
   }
 
-  // Open chats, this repo's first, then this space's.
+  // The open chats working in this very checkout: a chat's folder counts by its
+  // git toplevel, so a worktree's chats aren't the main repo's and the other
+  // way round. This space's first. Chats are local only.
   chats() {
+    if (!this.root || this.on) return [];
     const cwds = shared("chat.cwd") ?? {};
     const tabs = spaces().flatMap((s) => (s.tabs ?? []).map((t) => ({ ...t, spaceInfo: s })));
     const seen = new Set();
@@ -667,12 +676,51 @@ export default class Review extends View {
       if (seen.has(p.tab)) continue;
       seen.add(p.tab);
       const tab = tabs.find((t) => t.id === p.tab);
-      if (!tab) continue;
-      const cwd = cwds[p.tab] ?? "";
-      out.push({ tab: p.tab, name: tab.name || "Chat", space: tab.spaceInfo, cwd, here: Boolean(this.root) && (cwd === this.root || cwd.startsWith(this.root + "/")) });
+      const cwd = cwds[p.tab];
+      if (!tab || !cwd || this.chatRoots.get(cwd) !== this.root) continue;
+      out.push({ tab: p.tab, name: tab.name || "Chat", space: tab.spaceInfo, cwd });
     }
-    const rank = (c) => (c.here ? 0 : 2) + (c.space.id === this.space ? 0 : 1);
+    const rank = (c) => (c.space.id === this.space ? 0 : 1);
     return out.sort((a, b) => rank(a) - rank(b));
+  }
+
+  // Each chat folder's git toplevel (null: not in a repo), looked up once per folder.
+  resolveChats(cx) {
+    if (this.on) return;
+    for (const cwd of Object.values(shared("chat.cwd") ?? {})) {
+      if (!cwd || this.chatRoots.has(cwd)) continue;
+      this.chatRoots.set(cwd, undefined);
+      cx.spawn(async (cx) => {
+        let root = null;
+        try { root = await repository(cwd).root(); } catch { /* not a repo */ }
+        this.chatRoots.set(cwd, root);
+        cx.notify();
+      });
+    }
+  }
+
+  // ctrl-s, or a click on the button: one chat gets the comments at once,
+  // several open the list to pick from.
+  sendNow(cx) {
+    if (!this.comments().length) return;
+    const chats = this.chats();
+    if (chats.length === 1) this.send(chats[0], cx);
+    else if (chats.length > 1) { this.menu = "send"; this.sendSel = 0; this.keysOpen = false; cx.notify(); }
+  }
+
+  // The open list's keys: ctrl-n / ctrl-p (or the arrows) move, enter sends.
+  sendKey(k, cx) {
+    const chats = this.chats();
+    if (chats.length < 2) { this.closeMenu(cx); return true; }
+    const n = chats.length;
+    if (k === "ctrl-n" || k === "down") this.sendSel = (this.sendSel + 1) % n;
+    else if (k === "ctrl-p" || k === "up") this.sendSel = (this.sendSel - 1 + n) % n;
+    else if (k === "enter") { this.send(chats[Math.min(this.sendSel, n - 1)], cx); return true; }
+    else if (k === "escape") { this.closeMenu(cx); return true; }
+    else return false;
+    this.sendScroll.scroll_to_item(this.sendSel);
+    cx.notify();
+    return true;
   }
 
   send(target, cx) {
@@ -1687,6 +1735,7 @@ export default class Review extends View {
     if (!this.sig || sig.some((v, i) => v !== this.sig[i])) this.dirty = true;
     this.sig = sig;
     this.publish();
+    this.resolveChats(cx);
     if (this.dirty) this.flush(cx);
     this.loadVisible(cx);
     const at = this.here();
@@ -1763,6 +1812,11 @@ export default class Review extends View {
           if (e.keystroke === "escape") { this.clearSearch(cx); cx.stop_propagation(); }
           return;
         }
+        // The send list, while open, takes its keys.
+        if (this.menu === "send") {
+          if (this.sendKey(e.keystroke, cx)) cx.stop_propagation();
+          return;
+        }
         // Insert types: every key is its own, whatever else it means.
         if (this.mode === "insert" && !this.composer && !this.menu) {
           if (this.insertKey(e, cx)) cx.stop_propagation();
@@ -1773,6 +1827,7 @@ export default class Review extends View {
         else if (e.key_char === "/" && !this.composer && !this.menu) { this.openSearch(cx); cx.stop_propagation(); }
         else if (e.key_char === "?" && !this.composer && !this.menu) { this.keysOpen = !this.keysOpen; cx.notify(); cx.stop_propagation(); }
         else if (e.keystroke === "cmd-r" || (e.keystroke === "r" && !this.composer)) { this.manual = true; this.reload(cx); cx.stop_propagation(); }
+        else if (e.keystroke === "ctrl-s" && !this.composer && !this.menu) { this.sendNow(cx); cx.stop_propagation(); }
         else if (!this.composer && !this.menu && this.vimKey(e, cx)) cx.stop_propagation();
       })
       .child(this.hosted ? this.refBar(t) : this.topBar(t))
@@ -2100,40 +2155,57 @@ export default class Review extends View {
         .when(this.refs === null, (el) => el.child(div().px(8).py(6).text_size(12).text_color(t.dim).child("Loading refs…"))));
   }
 
+  // No chat in this checkout: disabled. One: a click sends to it. Several: the list.
   sendMenu(t) {
     const count = this.comments().length;
-    const openNow = this.menu === "send";
+    const chats = this.chats();
+    const many = chats.length > 1;
+    const live = count > 0 && chats.length > 0;
+    const openNow = this.menu === "send" && many && count > 0;
     const green = this.dark ? "#238636" : "#1f883d";
+    const repo = this.root ? this.root.replace(home(), "~") : "this repo";
+    const tip = !chats.length ? `No chat open in ${repo}`
+      : !count ? "No comments to send"
+      : many ? `Send to a chat in ${repo} (ctrl-s)` : `Send to ${chats[0].name} (ctrl-s)`;
     const trigger = h_flex().id("rv-send").h(28).px(12).gap(6).items_center().rounded(6).flex_none().text_size(12.5).font_medium()
-      .bg(count ? green : alpha(green, "66")).text_color("#ffffff").border_1().border_color(alpha("#ffffff", "1a"))
-      .when(count > 0, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(green, "e6"))))
+      .bg(live ? green : alpha(green, "66")).text_color(live ? "#ffffff" : alpha("#ffffff", "99")).border_1().border_color(alpha("#ffffff", "1a"))
+      .when(live, (el) => el.cursor_pointer().hover((s) => s.bg(alpha(green, "e6"))))
+      .when(!openNow, (el) => el.tooltip(tip))
       .child(svg(`${ICON}/send.svg`).size(13))
       .when(!this.narrow, (el) => el.child("Send comments"))
       .child(div().px(6).rounded(9).bg(alpha("#ffffff", "33")).text_size(11).child(String(count)))
-      .child(svg(`${ICON}/chevron-down.svg`).size(12));
-    return Popover.new("rv-pop-send").open(openNow && count > 0).anchor("bottom_right")
-      .on_open_change((open, cx) => { this.menu = open && this.comments().length ? "send" : null; cx.notify(); })
+      .when(many, (el) => el.child(svg(`${ICON}/chevron-down.svg`).size(12)));
+    if (!many) {
+      return trigger.on_mouse_down("left", stop)
+        .on_click((_e, cx) => { cx.stop_propagation(); if (live) this.send(chats[0], cx); });
+    }
+    return Popover.new("rv-pop-send").open(openNow).anchor("bottom_right")
+      .on_open_change((open, cx) => {
+        if (open && count) { this.menu = "send"; this.sendSel = 0; this.keysOpen = false; } else this.menu = null;
+        this.takeKeys();
+        cx.notify();
+      })
       .trigger(trigger)
-      .content(openNow && count ? this.sendList(t, count) : div());
+      .content(openNow ? this.sendList(t, count, chats) : div());
   }
 
-  sendList(t, count) {
-    const chats = this.chats();
-    const row = (id, icon, title, detail, action) => h_flex().id(id).h(40).px(10).gap(10).items_center().rounded(6).cursor_pointer().flex_none()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { cx.stop_propagation(); action(cx); })
-      .child(svg(`${ICON}/${icon}.svg`).size(15).flex_none().text_color(t.muted))
+  sendList(t, count, chats) {
+    const sel = Math.min(this.sendSel, chats.length - 1);
+    const row = (c, i) => h_flex().id(`rv-chat-${i}`).h(40).px(10).gap(10).items_center().rounded(6).cursor_pointer().flex_none()
+      .when(i === sel, (el) => el.bg(t.selected))
+      .hover((s) => s.bg(i === sel ? t.selected : t.hover))
+      .on_click((_e, cx) => { cx.stop_propagation(); this.send(c, cx); })
+      .child(svg(`${ICON}/robot.svg`).size(15).flex_none().text_color(t.muted))
       .child(v_flex().flex_1().min_w(0)
-        .child(div().truncate().text_size(12.5).text_color(t.foreground).child(title))
-        .when(Boolean(detail), (el) => el.child(div().truncate().text_size(11).text_color(t.dim).child(detail))));
+        .child(div().truncate().text_size(12.5).text_color(t.foreground).child(c.name))
+        .child(div().truncate().text_size(11).text_color(t.dim).child([c.cwd.replace(home(), "~"), c.space?.name].filter(Boolean).join(" · "))));
     return v_flex().w(340).p(6).gap(2).rounded(10).border_1().border_color(t.border).bg(t.popover).font_family(UI)
       .on_mouse_down("left", stop)
-      .child(div().px(10).pt(4).pb(6).text_size(11.5).font_semibold().text_color(t.dim).child(`Send ${plural(count, "comment")} to`))
-      .child(v_flex().id("rv-chats").max_h(320).overflow_y_scrollbar()
-        .children(chats.map((c, i) => row(`rv-chat-${i}`, "robot", c.name, [c.cwd ? c.cwd.replace(home(), "~") : null, c.space?.name].filter(Boolean).join(" · "), (cx) => this.send(c, cx))))
-        .when(!chats.length, (el) => el.child(div().px(10).py(6).text_size(12).text_color(t.dim).child("No chat tabs open."))))
-      .child(div().h(1).mx(4).my(4).bg(t.border))
-      .child(row("rv-chat-new", "plus", "New chat", this.root ? this.root.replace(home(), "~") : null, (cx) => this.send(null, cx)));
+      .child(h_flex().px(10).pt(4).pb(6).gap(8).items_center()
+        .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.dim).child(`Send ${plural(count, "comment")} to`))
+        .child(div().text_size(11).text_color(t.dim).child("ctrl-n ctrl-p ↵")))
+      .child(v_flex().id("rv-chats").max_h(320).overflow_y_scrollbar().track_scroll(this.sendScroll)
+        .children(chats.map(row)));
   }
 
   // ---- file header --------------------------------------------------------
