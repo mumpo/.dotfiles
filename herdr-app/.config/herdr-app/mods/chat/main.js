@@ -236,9 +236,9 @@ export default class Chat extends View {
       const current = spaces().find(s => s.active);
       if (current?.machine) notify({title:"Chat is available in local spaces."});
       else if (current) {
-        // From a chat pane, start where that chat is now (the host keeps its launch folder).
+        // From a chat pane, start where that chat is now (the host keeps its launch folder); from a review, in its repo.
         const pane = panes().find(x => x.pane === focused()?.pane);
-        const chatCwd = pane && !pane.terminal ? shared("chat.cwd")?.[pane.tab] : null;
+        const chatCwd = pane && !pane.terminal ? (shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab]) : null;
         newTab(current.id, chatCwd || focused()?.cwd || current.folder || home());
       }
       else run("mod.open", {name:"chat-space"});

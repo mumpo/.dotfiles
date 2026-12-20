@@ -81,7 +81,8 @@
   },
   "mod:review": {
     "ctrl-h": "review.side-left",
-    "ctrl-l": "review.side-right"
+    "ctrl-l": "review.side-right",
+    "cmd-t": "pane-nav.new-tab"
   },
   "terminal": {
     "cmd-f": "terminal.search",
