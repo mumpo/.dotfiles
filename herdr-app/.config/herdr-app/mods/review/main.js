@@ -53,7 +53,9 @@ const TREE = 280;
 const TREE_ROW = 28;
 const MARK = 18;
 const CODE = 12;
+// A code cell's width until the probe measures the code font's (JetBrains Mono's 0.6em).
 const CELL = 7.2;
+const PROBE = 200;
 const STEP = 20;
 // Diffs longer than this wait for "Load diff", as on GitHub.
 const LARGE = 1500;
@@ -152,6 +154,7 @@ export default class Review extends View {
     this.cwd = p.cwd || location().cwd;
     this.handle = cx.focus_handle();
     this.scroll = new Scroller("rv-scroll");
+    this.cell = CELL;
     this.gen = 0;
     this.files = [];
     this.cmp = null;
@@ -804,7 +807,7 @@ export default class Review extends View {
     const text = expandTabs(row.text);
     const piece = Math.max(0, Math.min(starts.length - 1, Math.floor(pos.y / zoom / ROW)));
     const end = (starts[piece + 1] ?? text.length + 1) - 1;
-    const col = Math.max(starts[piece], Math.min(end, starts[piece] + Math.floor(pos.x / zoom / CELL)));
+    const col = Math.max(starts[piece], Math.min(end, starts[piece] + Math.floor(pos.x / zoom / this.cell)));
     const key = side === "old" ? `o:${row.o}` : `n:${row.n}`;
     const fileIdx = this.nav.findIndex((x) => x.path === it.f.path);
     const stop = this.nav[fileIdx]?.list.find((s) => s.key === key);
@@ -1604,13 +1607,13 @@ export default class Review extends View {
     const shown = this.files.slice(0, this.limit);
     // Gutters fit the longest line number; code wraps at what's left.
     const maxLine = shown.reduce((m, f) => Math.max(m, f.maxLine ?? 1, f.newLines?.length ?? 0), 1);
-    this.numW = Math.max(36, String(maxLine).length * CELL + 18);
+    this.numW = Math.max(36, String(maxLine).length * this.cell + 18);
     const inner = W - 2 * PAD - 2;
     const codeW = split ? (inner - 1) / 2 - this.numW - MARK : inner - 2 * this.numW - MARK;
-    this.cols = Math.max(12, Math.floor((codeW - 8) / CELL) - 1);
+    this.cols = Math.max(12, Math.floor((codeW - 8) / this.cell) - 1);
     const cache = this.fileItems ?? new Map();
     const fresh = new Map();
-    const view = `${split}|${W}|${this.cols}|${JSON.stringify([...this.forced])}`;
+    const view = `${split}|${W}|${this.cell}|${this.cols}|${JSON.stringify([...this.forced])}`;
     shown.forEach((f, fi) => {
       const open = this.isOpen(f, viewed);
       const mine = byPath.get(f.path) ?? [];
@@ -1833,7 +1836,22 @@ export default class Review extends View {
       .child(this.hosted ? this.refBar(t) : this.topBar(t))
       .when(Boolean(this.error && this.cmp), (el) => el.child(div().px(PAD).py(6).text_size(12).text_color(t.blocked).bg(alpha(t.blocked, "14")).child(this.error)))
       .child(div().relative().flex_1().min_h(0).w_full().flex().flex_col().child(body)
+        .child(this.cellProbe())
         .when(this.keysOpen, (el) => el.child(div().absolute().top(4).right(PAD).child(this.keysList(t)))));
+  }
+
+  // The code font's real cell width: a hidden run of PROBE characters, measured
+  // as laid out (fonts differ: Fira Code's cell is wider than JetBrains Mono's).
+  cellProbe() {
+    return div().id("rv-cell-probe").absolute().top(-100).left(0).flex_none().whitespace_nowrap()
+      .font_family(this.mono).text_size(CODE).text_color("#00000000").child("0".repeat(PROBE))
+      .on_size_change((size, cx) => {
+        const cell = size.width / (settings().zoom ?? 1) / PROBE;
+        if (!(cell > 0) || Math.abs(cell - this.cell) < 0.001) return;
+        this.cell = cell;
+        this.dirty = true;
+        cx.notify();
+      });
   }
 
   // GitHub's file tree beside the diff: a click on a file goes to it, a
@@ -2287,13 +2305,13 @@ export default class Review extends View {
         let line = h_flex().h(ROW).flex_none().items_center();
         // The selection behind the text (to the line break on the line's last piece).
         const a = sel ? Math.max(sel[0], from) : 0, b = sel ? Math.min(sel[1], last ? to + 1 : to) : 0;
-        if (b > a) line = line.relative().child(div().absolute().top(0).left((a - from) * CELL).w((b - a) * CELL).h(ROW).bg(t.selection));
+        if (b > a) line = line.relative().child(div().absolute().top(0).left((a - from) * this.cell).w((b - a) * this.cell).h(ROW).bg(t.selection));
         line = line.children(sliceSpans(spans, from, to).map(piece));
         if (cursor == null || cursor < from || (cursor >= to && !last)) return line;
         // Laid over the text, not cut into it: the line keeps its layout.
-        if (this.mode === "insert") return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(2).h(ROW - 2).bg(this.caret));
+        if (this.mode === "insert") return line.relative().child(div().absolute().top(1).left((cursor - from) * this.cell).w(2).h(ROW - 2).bg(this.caret));
         const under = sliceSpans(spans, cursor, cursor + 1)[0]?.[0] ?? "";
-        return line.relative().child(div().absolute().top(1).left((cursor - from) * CELL).w(CELL).h(ROW - 2).flex().items_center()
+        return line.relative().child(div().absolute().top(1).left((cursor - from) * this.cell).w(this.cell).h(ROW - 2).flex().items_center()
           .rounded(2).bg(this.caret).text_color(this.caretText).child(under.replace(/ /g, " ")));
       }));
   }
