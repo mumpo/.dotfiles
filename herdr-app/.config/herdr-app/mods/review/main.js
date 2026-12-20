@@ -2472,7 +2472,7 @@ export default class Review extends View {
           .child(div().flex_1())
           .child(this.iconButton(t, `rv-edit-${c.id}`, "pencil", "Edit", (cx) => this.editComment(c, cx), { size: 22 }))
           .child(this.iconButton(t, `rv-del-${c.id}`, "x", "Delete", (cx) => this.deleteComment(c, cx), { size: 22 })))
-        .children(c.text.split("\n").map((l) => div().text_size(13).line_height(19).text_color(t.foreground).child(l || " "))));
+        .children(c.text.split("\n").map((l) => div().text_size(13).line_height("19px").text_color(t.foreground).child(l || " "))));
   }
 
   composerCard(it, t) {
