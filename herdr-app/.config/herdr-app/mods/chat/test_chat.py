@@ -258,6 +258,20 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("close"), None)
         self.assertIsNone(store.read(self.db, first["id"])["worker"])
 
+    def test_turn_after_an_update_replaces_an_outdated_worker(self):
+        with patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            first = self.call("send", text="one", options={})
+            with store.transaction(self.db):
+                chat = store.read(self.db, first["id"])
+                store.stop(chat)
+                chat["worker"]["version"] = "old"
+                store.save(self.db, chat)
+            second = self.call("send", text="two", options={})
+        self.assertEqual(proc.call_count, 2)
+        self.assertNotEqual(second["worker"]["id"], first["worker"]["id"])
+        self.assertEqual(second["worker"]["version"], bridge.code_version())
+
     def test_a_worker_that_died_lets_the_chat_go(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = 2 ** 22 + 7

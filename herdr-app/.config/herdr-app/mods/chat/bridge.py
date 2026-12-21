@@ -282,6 +282,13 @@ def append_turn(chat, message):
 
 
 def start_turn(chat, message, options):
+    # A worker keeps the code it started with: after an update, the next turn gets a current one (the session
+    # resumes), unless background tasks would end with it.
+    worker = chat.get("worker")
+    if worker and worker.get("version") not in (None, code_version()) and not chat.get("background"):
+        requests = chat.get("mcpRequests") or []
+        release(chat)
+        chat["mcpRequests"] = requests
     chat.update(options=options, error="", job=str(uuid.uuid4()), suggestion=None)
     append_turn(chat, message)
     ensure_worker(chat)
