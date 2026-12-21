@@ -901,6 +901,14 @@ export default class Chat extends View {
       this.setSessionScope(this.sessions.scope === "project" ? "all" : "project", cx);
       return true;
     }
+    if (this.menu === "files") {
+      const file = this.matches[this.choice || 0];
+      if (file == null) return false;
+      this.select(file, cx);
+      const end = this.input.value().length;
+      this.input.set_selected_range({start: end, end});
+      return true;
+    }
     const item = this.menu === "commands" ? this.choices()[this.choice || 0] : null;
     if (item == null) return this.acceptSuggestion(cx);
     const text = "/" + item + " ";
