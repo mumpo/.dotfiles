@@ -862,9 +862,10 @@ export default class Chat extends View {
       }
     });
     input.on("paste_other", (_, cx) => this.task(cx, async () => {
-      const pasted = await this.call("paste");
-      this.names[pasted] = "Pasted image" + (pasted.match(/\.\w+$/)?.[0] ?? ".png");
-      this.images.push(pasted);
+      for (const {path, name} of await this.call("paste")) {
+        if (name) this.names[path] = name;
+        this.images.push(path);
+      }
     }));
   }
   // The agent's guess at the next prompt (Claude's prompt suggestion), while there is nothing else to show.
@@ -1492,7 +1493,7 @@ export default class Chat extends View {
       box.child(div().self_end().max_w(860).rounded(10).bg(t.hover).px(14).py(10).child(m.role === "shell" ? "!" + m.text : m.text));
       for (const f of m.files || []) box.child(div().self_end().text_size(11).text_color(t.dim).child(f));
       for (const f of m.images || []) box.child(h_flex().self_end().gap(5).items_center().text_size(11).text_color(t.dim)
-        .child(svg("mods/chat/image.svg").size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
+        .child(svg("mods/chat/" + (imagePath(f) ? "image.svg" : "file.svg")).size(13).flex_none()).child(m.imageNames?.[(m.images || []).indexOf(f)] ?? f.split("/").pop()));
     } else {
       const live = this.chat.job && i === this.chat.messages.length - 1;
       const before = this.chat.messages[i - 1];
@@ -1540,7 +1541,7 @@ export default class Chat extends View {
       .on_action("chat.cycleMode", (_e, cx) => this.cycleMode(cx))
       .on_action("chat.cutOrClose", (_e, cx) => this.cutOrClose(cx))
       .on_key_down((e,cx) => this.menuKey(e, cx))
-      .on_drop((e,cx) => { this.images.push(...e.paths.filter(imagePath)); cx.notify(); });
+      .on_drop((e,cx) => { this.images.push(...e.paths); cx.notify(); });
     const transcript = v_flex().id("chat-transcript").size_full().overflow_y_scrollbar()
       .track_scroll(this.scroll).px(24).py(12).gap(8)
       .on_scroll_wheel((e, cx) => {
@@ -1842,7 +1843,7 @@ export default class Chat extends View {
     controls.child(div().id("attach").size(28).rounded(6).flex().items_center().justify_center().cursor_pointer()
       .text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("Attach file")
       .on_click((_, cx) => this.task(cx, async () => {
-        this.images.push(...((await pickFiles({prompt:"Attach image",multiple:true})) || []).filter(imagePath));
+        this.images.push(...((await pickFiles({prompt:"Attach",multiple:true})) || []));
       }))
       .child(svg("mods/chat/plus.svg").size(18).flex_none()));
     const mode = this.mode();

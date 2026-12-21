@@ -183,6 +183,29 @@ class Sessions(unittest.TestCase):
         self.assertNotIn("later content", prompt)
         self.assertEqual(Path(images[0]).read_bytes(), b"sample image bytes")
 
+    def test_any_file_attaches(self):
+        pdf = self.root / "spec.pdf"
+        pdf.write_bytes(b"%PDF-1.4 sample")
+        notes = self.root / "notes.log"
+        notes.write_text("log line")
+        blob = self.root / "data.bin"
+        blob.write_bytes(b"\0\1\2")
+        with patch.object(bridge, "ROOT", self.root / "data"), patch("bridge.subprocess.Popen") as proc:
+            proc.return_value.pid = os.getpid()
+            c = self.call("send", text="Look", images=[str(pdf), str(notes), str(blob)], options={})
+        pdf.unlink()
+        message = c["messages"][-2]
+        self.assertEqual(message["imageNames"], ["spec.pdf", "notes.log", "data.bin"])
+        text, native = providers.prompt(c, documents=True)
+        self.assertEqual([Path(p).read_bytes() for p in native], [b"%PDF-1.4 sample"])
+        self.assertIn("log line", text)
+        self.assertIn("data.bin: " + str(blob), text)
+        self.assertNotIn("notes.log: ", text)
+        # Codex takes no PDF block: it gets the saved copy's path.
+        text, native = providers.prompt(c)
+        self.assertEqual(native, [])
+        self.assertIn("spec.pdf: " + message["images"][0], text)
+
     def test_missing_attachment_keeps_current_thread(self):
         with self.assertRaises(ValueError):
             self.call("send", text="review", files=["../outside.md"], options={})

@@ -3,7 +3,6 @@ the agent or the user."""
 import base64
 import json
 import re
-import mimetypes
 import os
 import queue
 import signal
@@ -183,7 +182,17 @@ def shell_context(m):
     return text + (f"\n<bash-exit-code>{m['code']}</bash-exit-code>" if m.get("code") else "")
 
 
-def prompt(chat, native_fork=False, plan_note=False):
+IMAGE_TYPES = {".png":"image/png", ".jpg":"image/jpeg", ".jpeg":"image/jpeg", ".gif":"image/gif", ".webp":"image/webp"}
+
+
+def native_type(path, documents=True):
+    """The media type an agent takes as its own content block: images, and PDFs where `documents`."""
+    suffix = Path(path).suffix.lower()
+    return IMAGE_TYPES.get(suffix) or ("application/pdf" if documents and suffix == ".pdf" else None)
+
+
+def prompt(chat, native_fork=False, plan_note=False, documents=False):
+    """The turn's text and the attachments sent as content blocks; the rest are named by path for the agent's tools."""
     message = chat["messages"][-2]
     # A `!` run reaches the agent the way Claude Code passes it.
     text = shell_context(message) if message["role"] == "shell" else message["text"]
@@ -193,6 +202,16 @@ def prompt(chat, native_fork=False, plan_note=False):
         text += "\n\nReferenced project files:\n" + "\n".join(message["files"])
     if message.get("fileContents"):
         text += "\n\nAttached file contents:\n" + json.dumps(message["fileContents"], ensure_ascii=False)
+    labels = message.get("imageNames") or []
+    native, elsewhere = [], []
+    for i, path in enumerate(message.get("images", [])):
+        label = labels[i] if i < len(labels) else Path(path).name
+        if native_type(path, documents):
+            native.append(path)
+        elif label not in message.get("fileContents", {}):
+            elsewhere.append(f"{label}: {path}")
+    if elsewhere:
+        text += "\n\nAttached files (read them from these paths):\n" + "\n".join(elsewhere)
     # A fork or edit starts a new native session at this exact message boundary.
     earlier = chat["messages"][:-2]
     if not chat["native"] and not native_fork and earlier:
@@ -200,7 +219,7 @@ def prompt(chat, native_fork=False, plan_note=False):
                                                         "stdout", "stderr", "code")}
                    for m in earlier]
         text = "Conversation so far:\n" + json.dumps(context, ensure_ascii=False) + "\n\n" + text
-    return text, message.get("images", [])
+    return text, native
 
 
 # Permission modes from the chat UI, per agent. Other values pass through unchanged.
@@ -771,12 +790,14 @@ def claude_session(chat, port):
                 control({"subtype":"set_permission_mode", "mode":CLAUDE_MODES.get(mode, mode) if mode else "default"})
             applied.update(model=opts.get("model"), permission=opts.get("permission"))
             # The first turn of a fork starts the native session at the checkpoint, so it needs no context.
-            text, images = prompt(chat, state["forked"])
+            text, attached = prompt(chat, state["forked"], documents=True)
             state["forked"] = False
             content = [{"type":"text","text":text}]
-            for path in images:
-                content.append({"type":"image","source":{"type":"base64","media_type":mimetypes.guess_type(path)[0],
-                               "data":base64.b64encode(Path(path).read_bytes()).decode()}})
+            for path in attached:
+                kind = native_type(path)
+                content.append({"type":"document" if kind == "application/pdf" else "image",
+                                "source":{"type":"base64","media_type":kind,
+                                          "data":base64.b64encode(Path(path).read_bytes()).decode()}})
             send({"type":"user","message":{"role":"user","content":content},"parent_tool_use_id":None,
                   "session_id":chat["native"] or ""})
             state["running"] = True

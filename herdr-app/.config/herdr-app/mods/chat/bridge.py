@@ -461,9 +461,16 @@ def import_chat(db, cwd, key):
 
 
 def clipboard_image():
+    """Files copied in Finder, as their own paths; otherwise the clipboard image, saved as a PNG."""
     path = ROOT / (str(uuid.uuid4()) + ".png")
     script = """ObjC.import('AppKit');function run(args) {
       const board = $.NSPasteboard.generalPasteboard;
+      const urls = board.readObjectsForClassesOptions($([$.NSURL]), $({NSPasteboardURLReadingFileURLsOnlyKey: true}));
+      if (!urls.isNil() && urls.count) {
+        const paths = [];
+        for (let i = 0; i < urls.count; i++) paths.push(urls.objectAtIndex(i).path.js);
+        return JSON.stringify(paths);
+      }
       let data = board.dataForType($.NSPasteboardTypePNG);
       if (data.isNil()) data = board.dataForType($.NSPasteboardTypeTIFF);
       if (data.isNil()) throw Error('Clipboard has no image');
@@ -474,8 +481,11 @@ def clipboard_image():
     result = subprocess.run(["osascript","-l","JavaScript","-e",script,str(path)], capture_output=True, text=True)
     if result.returncode:
         raise ValueError(result.stderr.strip() or "Cannot read the clipboard image.")
+    if result.stdout.strip():
+        return [{"path":p} for p in json.loads(result.stdout) if os.path.isfile(p)]
     try:
-        return attachment(path, ".png")
+        saved = attachment(path, ".png")
+        return [{"path":saved, "name":"Pasted image.png"}]
     finally:
         path.unlink(missing_ok=True)
 
@@ -505,37 +515,43 @@ def attachments(message, cwd, names=None):
     names = names or {}
     images = []
     labels = []
-    vectors = []
     for value in message["images"]:
         path = Path(value)
-        if path.suffix.lower() == ".svg":
-            # Models take no SVG as an image; it is text, so send its markup like a file.
-            if not path.is_file() or path.stat().st_size > 256 * 1024:
-                raise ValueError("Choose an SVG under 256 KB.")
-            message.setdefault("fileContents", {})[path.name] = path.read_text()
-            vectors.append(path.name)
-            continue
-        if path.suffix.lower() not in (".png",".jpg",".jpeg",".gif",".webp"):
-            raise ValueError("Choose a PNG, JPEG, GIF, or WebP image.")
+        suffix = path.suffix.lower()
+        if not path.is_file():
+            raise ValueError(f"Cannot attach {path.name}: not a file.")
+        size = path.stat().st_size
         # A pasted image is saved under a hash; the app's data folder holds the copies.
-        label = names.get(value) or ("Pasted image" + path.suffix.lower() if ROOT in path.parents else path.name)
-        images.append(attachment(path, path.suffix.lower()))
+        label = names.get(value) or ("Pasted image" + suffix if ROOT in path.parents else path.name)
+        if providers.native_type(path):
+            if suffix == ".pdf" and size > 32 * 1024 * 1024:
+                raise ValueError(f"Cannot attach {label}: PDFs go up to 32 MB.")
+            images.append(attachment(path, suffix))
+        elif size <= 256 * 1024 and (content := text_content(path)) is not None:
+            # Text (SVG markup too: models take no SVG as an image) goes in the prompt.
+            message.setdefault("fileContents", {})[label] = content
+            images.append(attachment(path, suffix))
+        else:
+            # Other binaries: the agent reads them from where they are with its own tools.
+            images.append(str(path))
         labels.append(label)
     for value in message["files"]:
         path = (Path(cwd) / value).resolve()
         if os.path.commonpath([cwd, str(path)]) != cwd or not path.is_file():
             raise ValueError("Choose a file inside this project.")
         # Larger and binary files are referenced by path for the agent's file tools.
-        if path.stat().st_size <= 256 * 1024:
-            try:
-                content = path.read_text()
-                if "\0" not in content:
-                    message.setdefault("fileContents", {})[value] = content
-            except UnicodeDecodeError:
-                pass
+        if path.stat().st_size <= 256 * 1024 and (content := text_content(path)) is not None:
+            message.setdefault("fileContents", {})[value] = content
     message["images"] = images
     message["imageNames"] = labels
-    message["files"] = [*message["files"], *vectors]
+
+
+def text_content(path):
+    try:
+        content = path.read_text()
+    except UnicodeDecodeError:
+        return None
+    return None if "\0" in content else content
 
 
 SHELL_OUTPUT = 30000
