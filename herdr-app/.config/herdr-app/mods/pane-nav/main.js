@@ -47,10 +47,10 @@ export default class PaneNav extends View {
           const p = panes().find(x => x.pane === focused()?.pane);
           run(p?.mod === "chat" ? "tab.close" : "pane.close");
         }
-        // The host's tab.new takes a mod pane's launch folder; start where the chat is now, or in the review's repo.
+        // The host's tab.new takes a mod pane's launch folder; start where the chat is now, or in the review's repo (a markdown tab's folder).
         else if (c === "new-tab") {
           const p = panes().find(x => x.pane === focused()?.pane);
-          const cwd = p && !p.terminal ? (shared("chat.cwd")?.[p.tab] ?? shared("review.root")?.[p.tab]) : null;
+          const cwd = p && !p.terminal ? (shared("chat.cwd")?.[p.tab] ?? shared("review.root")?.[p.tab] ?? shared("markdown.root")?.[p.tab]) : null;
           run("tab.new", cwd ? { folder: cwd } : {});
         }
         else if (c === "show-pr") {

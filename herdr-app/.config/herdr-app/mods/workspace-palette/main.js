@@ -35,6 +35,7 @@ const NAMED = [
   ...["left", "right", "up", "down"].map((d) => ["pane.swap", { direction: d }, "Pane", `Swap pane ${d}`, "move"]),
   ["mod.open", { name: "chat" }, "Tab", "New chat tab", "agent claude codex conversation"],
   ["mod.open", { name: "review" }, "Tab", "New review tab", "diff files changed pr comments code review"],
+  ["mod.open", { name: "markdown" }, "Tab", "New markdown tab", "md notes docs readme editor files"],
   ["mod.open", {name: "chat-space"}, "Space", "New space", "workspace"],
   ["mod.open", { name: "project-picker" }, "Space", "Open project…", "folder dev repo space workspace"],
   ["mod.open", { name: "project-clone" }, "Space", "Clone project…", "github gh repo download owner org space workspace"],

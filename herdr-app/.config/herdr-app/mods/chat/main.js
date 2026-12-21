@@ -238,7 +238,7 @@ export default class Chat extends View {
       else if (current) {
         // From a chat pane, start where that chat is now (the host keeps its launch folder); from a review, in its repo.
         const pane = panes().find(x => x.pane === focused()?.pane);
-        const chatCwd = pane && !pane.terminal ? (shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab]) : null;
+        const chatCwd = pane && !pane.terminal ? (shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab] ?? shared("markdown.root")?.[pane.tab]) : null;
         newTab(current.id, chatCwd || focused()?.cwd || current.folder || home());
       }
       else run("mod.open", {name:"chat-space"});

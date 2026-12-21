@@ -8,6 +8,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { panes, props, run, theme, home, layout, settings, shared } from "herdr";
 import { reviewBar } from "./review-bar.js";
+import { markdownBar } from "./markdown-bar.js";
 
 // Match the first visible tab frame, including the active child of a stack.
 function paneFrame(node) {
@@ -69,6 +70,12 @@ export default class Pane extends View {
         .on_size_change((size, cx) => { const w = size.width / (settings().zoom ?? 1); if (w !== this.width) { this.width = w; cx.notify(); } })
         .on_click(() => run("pane.focus", { pane: p.pane }))
         .child(reviewBar(t, p.tab, shared("review.bar")?.[p.tab], this.width ?? 1200));
+    }
+    // A markdown pane's bar: its file, save state and vim mode.
+    if (p.mod === "markdown") {
+      return div().id(`pane-head-${p.pane}`).size_full()
+        .on_click(() => run("pane.focus", { pane: p.pane }))
+        .child(markdownBar(t, p.tab, shared("markdown.bar")?.[p.tab]));
     }
     const name = ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || "shell";
     const pic = icon(p.program, 14, t.dim);

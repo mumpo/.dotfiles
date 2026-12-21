@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Open a markdown file in a Markdown tab of the running Herdr window, or the
+# tab's file navigator when no file is given.
+#   md-open [-C <dir>] [<file>[:<line>]]
+# A file already open in a Markdown tab is shown there (at <line>).
+set -euo pipefail
+
+dir=$PWD
+if [[ ${1:-} == -C ]]; then dir=${2:?-C needs a directory}; shift 2; fi
+arg=${1:-}
+dir=$(cd "$dir" && pwd)
+
+file="" line=""
+if [[ -n $arg ]]; then
+  if [[ ! -e $arg && $arg =~ ^(.*):([0-9]+)$ ]]; then arg=${BASH_REMATCH[1]}; line=${BASH_REMATCH[2]}; fi
+  [[ $arg == /* ]] || arg="$dir/$arg"
+  parent=$(dirname "$arg")
+  [[ -d $parent ]] || { echo "md-open: $parent doesn't exist" >&2; exit 1; }
+  file="$(cd "$parent" && pwd)/$(basename "$arg")"
+  root=$(git -C "$parent" rev-parse --show-toplevel 2>/dev/null || (cd "$parent" && pwd))
+else
+  root=$dir
+fi
+slot=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+
+props=$(jq -nc --arg cwd "$dir" --arg root "$root" --arg slot "$slot" --arg file "$file" --arg line "$line" \
+  '{cwd: $cwd, root: $root, slot: $slot} + (if $file != "" then {file: $file} else {} end) + (if $line != "" then {line: ($line | tonumber)} else {} end)')
+
+exec herdr-app do tab.new --name "Markdown $slot" --mod markdown --props "$props"

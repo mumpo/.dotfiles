@@ -17,7 +17,7 @@ export default class ChatSpace extends View {
     const current = spaces().find(s => s.active);
     const f = focused();
     const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
-    const chatCwd = pane && !pane.terminal ? (shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab]) : null;
+    const chatCwd = pane && !pane.terminal ? (shared("chat.cwd")?.[pane.tab] ?? shared("review.root")?.[pane.tab] ?? shared("markdown.root")?.[pane.tab]) : null;
     const cwd = folder || chatCwd || f?.cwd || current?.folder || home();
     cx.spawn(async cx => {
       try {

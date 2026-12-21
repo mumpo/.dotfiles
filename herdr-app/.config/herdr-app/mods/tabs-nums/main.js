@@ -37,11 +37,15 @@ const chatProgram = (tab, ps) => {
 // A review tab shows the review icon.
 const reviewProgram = (tab, ps) => ps.some(p => p.tab === tab && p.mod === "review") ? { icon: "mods/tabs-nums/review.svg", tint: true } : null;
 
+// A markdown tab shows the markdown icon.
+const markdownProgram = (tab, ps) => ps.some(p => p.tab === tab && p.mod === "markdown") ? { icon: "mods/tabs-nums/markdown.svg", tint: true } : null;
+
 // The "+" menu: what a new tab holds.
 const NEW_TABS = [
   ["terminal", "Terminal", "mods/tabs-nums/terminal.svg", () => run("tab.new")],
   ["chat", "Chat", "mods/tabs-nums/robot.svg", () => run("mod.open", { name: "chat" })],
   ["review", "Review", "mods/tabs-nums/review.svg", () => run("mod.open", { name: "review" })],
+  ["markdown", "Markdown", "mods/tabs-nums/markdown.svg", () => run("mod.open", { name: "markdown" })],
 ];
 
 // A chat tab has no terminal, so the host never gives it a status: the chat publishes its own.
@@ -101,7 +105,7 @@ export default class Tabs extends View {
     const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
     const item = (c, i) => {
-      const program = chatProgram(c.id, panes()) ?? reviewProgram(c.id, panes()) ?? panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
+      const program = chatProgram(c.id, panes()) ?? reviewProgram(c.id, panes()) ?? markdownProgram(c.id, panes()) ?? panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
       const name = tabName(c, panes());
       const tab = h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(6).items_center().flex_none().text_size(12.8)
         // A rename or status dot on this or an earlier tab can push the active one out.

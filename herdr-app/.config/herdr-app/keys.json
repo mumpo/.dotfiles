@@ -73,7 +73,8 @@
     "ctrl-j": "pane-nav.down",
     "ctrl-k": "pane-nav.up",
     "ctrl-l": "pane-nav.right",
-    "cmd-shift-r": "mod.open:review"
+    "cmd-shift-r": "mod.open:review",
+    "cmd-shift-m": "mod.open:markdown"
   },
   "mod:chat": {
     "cmd-x": "pane-nav.close",
@@ -83,6 +84,12 @@
     "ctrl-h": "review.side-left",
     "ctrl-l": "review.side-right",
     "ctrl-b": "review.toggle-tree",
+    "cmd-t": "pane-nav.new-tab"
+  },
+  "mod:markdown": {
+    "ctrl-h": "markdown.left",
+    "ctrl-l": "markdown.right",
+    "ctrl-b": "markdown.toggle-tree",
     "cmd-t": "pane-nav.new-tab"
   },
   "terminal": {

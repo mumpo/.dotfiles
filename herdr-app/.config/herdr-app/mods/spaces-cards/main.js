@@ -29,12 +29,12 @@ const base = (path) => (path ?? "").replace(/\/+$/, "").split("/").pop() || "~";
 // Where a space is now: the live folder of its active tab (a chat publishes its own,
 // a review its repo), else of its other tabs in order, else where it was made.
 function place(s, ps) {
-  const chats = shared("chat.cwd") ?? {}, reviews = shared("review.root") ?? {};
+  const chats = shared("chat.cwd") ?? {}, reviews = shared("review.root") ?? {}, docs = shared("markdown.root") ?? {};
   const tabs = [...(s.tabs ?? [])].sort((a, b) => Number(b.active) - Number(a.active));
   for (const c of tabs) {
     const mine = ps.filter((p) => p.tab === c.id).sort((a, b) => Number(b.focused) - Number(a.focused));
     for (const p of mine) {
-      const at = p.cwd || (p.mod === "chat" ? chats[p.tab] : p.mod === "review" ? reviews[p.tab] : null);
+      const at = p.cwd || (p.mod === "chat" ? chats[p.tab] : p.mod === "review" ? reviews[p.tab] : p.mod === "markdown" ? docs[p.tab] : null);
       if (at) return at;
     }
   }
