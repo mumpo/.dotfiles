@@ -18,3 +18,9 @@ automatic writes to the repository's TODO.md (off by default).
 Keep tasks concise and do not modify task files during plan-only work. If
 `todo` is unavailable, use `python3 ~/.config/herdr-app/mods/todo/todo.py`
 with the same arguments when that file exists; otherwise continue the task.
+
+# Showing files (Herdr)
+
+To show the user a markdown file (a plan, notes, docs), open it in Herdr's
+Markdown tab with `md-open <file>[:<line>]`, not nvim. `md-open` alone opens
+the folder's file navigator.
