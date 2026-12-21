@@ -303,7 +303,7 @@ export default class Chat extends View {
       // Scrolling back to the bottom resumes following.
       if (!this.follow && !this.glideTask && this.atBottom(8)) { this.follow = true; this.unread = false; cx.notify(); }
       this.syncStatus();
-      if (this.chat) this.syncPlaceholder();
+      if (this.chat && this.syncPlaceholder()) cx.notify();
       const auth = this.chat?.mcp?.auth;
       if (auth && this.mcpSignIn === auth.name && this.mcpOpened !== auth.token) {
         this.mcpOpened = auth.token; this.mcpSignIn = null;
@@ -877,13 +877,14 @@ export default class Chat extends View {
   // empty composer gets a new one with the other placeholder, keeping the keyboard.
   syncPlaceholder() {
     const wanted = this.promptSuggestion() || HINT;
-    if (wanted === (this.placeholder ?? HINT) || this.input.value()) return;
+    if (wanted === (this.placeholder ?? HINT) || this.input.value()) return false;
     const old = this.input, focused = this.composerFocused;
     this.input = this.newInput(wanted);
     this.wireInput(this.input);
     this.placeholder = wanted;
     old.release();
     if (focused) this.input.focus();
+    return true;
   }
   // Tab or → on an empty composer takes the suggestion into it, without sending.
   acceptSuggestion(cx) {
