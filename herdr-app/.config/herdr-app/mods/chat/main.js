@@ -1795,6 +1795,8 @@ export default class Chat extends View {
           cx => this.select(item, cx), "option-" + (item.id || item))
           .when(index === (this.choice || 0), el => el.bg(t.hover)));
       }
+      if (!this.choices().length) list.child(div().px(8).py(4).text_size(12).text_color(t.dim)
+        .child(this.menu === "files" ? "No files match" : this.menu === "commands" ? "No commands match" : "Nothing to pick"));
       floating.push(list);
     }
     if (c?.context) {
