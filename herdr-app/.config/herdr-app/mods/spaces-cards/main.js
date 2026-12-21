@@ -2,7 +2,7 @@
 // the repo's GitHub owner avatar (a dotted box outside a repo) and the repo or
 // folder name, commits to pull/push, agents per kind and other tabs; the agent tab's title;
 // the branch, with a worktree mark for linked checkouts. Click to switch,
-// right-click for the space menu. Quick jump (cmd-j) badges come from shared "quickjump".
+// right-click for the space menu. Quick jump (cmd-w) badges come from shared "quickjump".
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -193,7 +193,7 @@ export default class SpacesCards extends View {
     const jump = shared("quickjump");
     const label = jump?.labels?.[s.id];
     if (!label?.startsWith(jump.typed ?? "")) return null;
-    return div().absolute().top(8).left(10).h(18).min_w(18).px(4).rounded(4).bg("#facc15").text_color("#1f1f1f")
+    return div().flex_none().h(18).min_w(18).px(4).rounded(4).bg("#facc15").text_color("#1f1f1f")
       .text_size(11).font_semibold().flex().items_center().justify_center().child(label);
   }
 
@@ -232,7 +232,7 @@ export default class SpacesCards extends View {
       .on_click(() => { if (!this.moved) run("space.select", { id: s.id }); })
       .on_mouse_down("right", (_e, cx) => { stop(_e, cx); openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } }); })
       .child(h_flex().gap(8).items_center().text_size(12.5).text_color(t.muted)
-        .child(this.mark(g, t))
+        .child(this.badge(s, t) ?? this.mark(g, t))
         .child(div().flex_1().min_w(0).truncate().child(s.named ? s.name : g?.name ?? base(place(s, ps))))
         .child(h_flex().gap(8).items_center().flex_none().text_size(11.5).text_color(t.dim)
           .when(Boolean(g?.behind), (el) => el.child(h_flex().gap(1).items_center().child(svg(`${ICON}/down.svg`).size(11)).child(String(g.behind))))
@@ -250,8 +250,7 @@ export default class SpacesCards extends View {
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => { stop(_e, cx); cx.open_url(g.pr.url); })
           .child(svg(`${ICON}/pr.svg`).size(12).flex_none())))))
-      .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))))
-      .children([this.badge(s, t)].filter(Boolean));
+      .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))));
   }
 
   dragMove(e, cx) {
@@ -291,7 +290,7 @@ export default class SpacesCards extends View {
       .on_click(() => run("space.select", { id: s.id }))
       .child(this.mark(g, t, 18))
       .when(Boolean(st), (el) => el.child(div().absolute().top(2).right(2).child(st)))
-      .children([this.badge(s, t)?.top(0).left(0)].filter(Boolean));
+      .children([this.badge(s, t)?.absolute().top(0).left(0)].filter(Boolean));
   }
 
   render() {

@@ -6,8 +6,8 @@ import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { props, theme, layout, spaces, run, closeOverlay, shared, setShared } from "herdr";
 
-// Home row first: the easiest letters go to the first spaces.
-const ALPHABET = "asdfghjklqwertyuiopzxcvbnm";
+// Digits first, then letters: the first nine spaces are 1..9, then a, b, c...
+const ALPHABET = "123456789abcdefghijklmnopqrstuvwxyz";
 const MODIFIERS = new Set(["shift", "control", "ctrl", "alt", "meta", "cmd", "super", "platform", "function", "capslock"]);
 
 function find(node, id) {
@@ -19,7 +19,7 @@ function find(node, id) {
   return null;
 }
 
-// One letter up to 26 spaces, else two.
+// One character up to 35 spaces, else two.
 function labels(tabs) {
   const out = {};
   const A = ALPHABET.length;
