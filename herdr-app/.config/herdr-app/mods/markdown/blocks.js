@@ -522,3 +522,95 @@ export function renderBlock(model, bi, inject = null) {
   };
   return { text, toRender, toSource, caret };
 }
+
+// ---- tables ----------------------------------------------------------------
+// A table is drawn a row at a time, each cell its own TextView, so every row
+// is measured on its own (a table's TextView says nothing of where its rows
+// are, and they wrap to very different heights).
+
+// Roughly what a cell shows: links as their text, no emphasis marks.
+const shown = (t) => t.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\\(.)/g, "$1").replace(/[*_~]/g, "");
+
+// About how wide `t` draws: code spans are monospace on a padded chip.
+function widthOf(t, charW) {
+  let w = 0;
+  t.split(/(`[^`]+`)/).forEach((part, k) => {
+    w += k % 2 ? (part.length - 2) * charW * 1.2 + 10 : part.replace(/`/g, "").length * charW;
+  });
+  return w;
+}
+
+// Column widths filling `width`, as a browser lays out an auto table at 100%:
+// each column gets at least its longest word, the rest goes by how much it holds.
+export function tableColumns(model, bi, width, { charW, pad }) {
+  const b = model.blocks[bi];
+  const n = model.info[b.from].cells.length;
+  const want = new Array(n).fill(0), min = new Array(n).fill(0);
+  for (let i = b.from; i < b.to; i++) {
+    if (i === b.from + 1) continue;
+    model.info[i].cells.slice(0, n).forEach((c, k) => {
+      const t = shown(model.text.slice(c.a, c.b).trim());
+      want[k] = Math.max(want[k], widthOf(t, charW) + 2 * pad);
+      // A word must fit whatever its letters, so its width is taken generously; lines break
+      // after a - or / before a letter (not in a date or a number).
+      min[k] = Math.max(min[k], Math.max(0, ...t.split(/\s+|(?<=[-/])(?=[A-Za-z])/).map((w) => widthOf(w, charW) * 1.25 + charW)) + 2 * pad + 2);
+    });
+  }
+  for (let k = 0; k < n; k++) {
+    min[k] = Math.min(Math.max(min[k], 3 * charW + 2 * pad), width / 2);
+    want[k] = Math.max(want[k], min[k]);
+  }
+  const sum = (a) => a.reduce((x, y) => x + y, 0);
+  const total = sum(want);
+  if (total <= width) return want.map((w) => (w / total) * width);
+  const room = width - sum(min);
+  if (room <= 0) return min.map((w) => (w / sum(min)) * width);
+  const extra = sum(want.map((w, k) => w - min[k]));
+  return min.map((m, k) => m + (room * (want[k] - m)) / extra);
+}
+
+// About how tall a row draws in `cols`, before it's measured.
+export function rowHeight(model, line, cols, { charW, pad, line: lineH, padY }) {
+  let rows = 1;
+  model.info[line].cells.slice(0, cols.length).forEach((c, k) => {
+    const t = shown(model.text.slice(c.a, c.b).trim());
+    rows = Math.max(rows, Math.ceil(widthOf(t, charW) / Math.max(charW, cols[k] - 2 * pad)));
+  });
+  return rows * lineH + 2 * padY + 1;
+}
+
+// A cell's text starts a block of its own when drawn alone (a list, a heading,
+// a quote); a word joiner in front keeps it inline, as it is in the table.
+const BLOCKISH = /^(?:[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|#|>|[-*_=]{3}|```|~~~)/;
+
+// What a cell's TextView gets: its source [a, b) without the padding, as
+// renderBlock gives a block's (offset maps, the caret).
+export function renderCell(model, a, b, inject = null) {
+  const s = model.text;
+  let x = a, y = b;
+  while (x < y && (s[x] === " " || s[x] === "\t")) x++;
+  while (y > x && (s[y - 1] === " " || s[y - 1] === "\t")) y--;
+  const body = s.slice(x, y);
+  const prefix = BLOCKISH.test(body) ? FILL : "";
+  let text = prefix + body;
+  const map = (o) => Math.max(x, Math.min(y, o)) - x + prefix.length;
+  let at = -1, len = 0, caret = null;
+  if (inject) {
+    at = map(inject.raw ? inject.at : injectionPoint(s, inject.at));
+    const fill = inject.empty ? FILL : "";
+    text = text.slice(0, at) + fill + inject.glyph + text.slice(at);
+    len = fill.length + inject.glyph.length;
+    caret = [at + fill.length, at + len];
+  }
+  if (model.refs && body.includes("[")) text += "\n\n" + model.refs;
+  const toRender = (o) => {
+    const r = map(o);
+    return at >= 0 && r >= at ? r + len : r;
+  };
+  const toSource = (r) => {
+    let z = r;
+    if (at >= 0 && z >= at) z = Math.max(at, z - len);
+    return Math.max(x, Math.min(y, z - prefix.length + x));
+  };
+  return { text, toRender, toSource, caret };
+}

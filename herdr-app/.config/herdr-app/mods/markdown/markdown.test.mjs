@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parse, inlineStops, injectionPoint, renderBlock, CARET } from "./blocks.js";
+import { parse, inlineStops, injectionPoint, renderBlock, renderCell, rowHeight, tableColumns, CARET, FILL } from "./blocks.js";
 import { diffLines, merge3, remapOffset } from "./remap.js";
 import { formatTable } from "./edit.js";
 import { Vim } from "./vim.js";
@@ -203,6 +203,31 @@ test("search over visible text", () => {
   assert.equal(v.text.slice(v.cur, v.cur + 3), "two");
   v.nextMatch(1);
   assert.equal(v.cur, v.text.lastIndexOf("two"));
+});
+
+test("table columns fill the width and fit their longest words", () => {
+  const m = parse("| When | What |\n|---|---|\n| W27 | " + "a long sentence that wraps ".repeat(8) + "|\n| W28 | `consent-change-on-published-study` x |\n");
+  const opts = { charW: 8, pad: 10 };
+  const cols = tableColumns(m, 0, 800, opts);
+  assert.equal(Math.round(cols.reduce((a, b) => a + b, 0)), 800);
+  assert.ok(cols[0] >= 4 * 8 + 20, "When fits");
+  assert.ok(cols[1] > cols[0]);
+  const short = tableColumns(parse("| a | b |\n|---|---|\n| x | y |\n"), 0, 400, opts);
+  assert.equal(Math.round(short[0] + short[1]), 400);
+  assert.ok(rowHeight(m, 2, cols, { ...opts, line: 26, padY: 8 }) > rowHeight(m, 3, cols, { ...opts, line: 26, padY: 8 }));
+});
+
+test("a cell renders alone: trimmed, inline, with the caret", () => {
+  const m = parse("| a | - b **c** |\n|---|---|\n");
+  const c = m.info[0].cells[1];
+  const r = renderCell(m, c.a, c.b);
+  assert.ok(r.text.startsWith(FILL + "- b"), "kept from becoming a list");
+  assert.equal(r.text.slice(r.toRender(c.a + 3), r.toRender(c.a + 4)), "b");
+  assert.equal(r.toSource(r.toRender(c.a + 3)), c.a + 3);
+  const at = m.text.indexOf("b ");
+  const i = renderCell(m, c.a, c.b, { at, glyph: CARET, empty: false, raw: true });
+  assert.equal(i.text.slice(i.caret[0], i.caret[1]), CARET);
+  assert.equal(i.text.slice(i.toRender(at), i.toRender(at) + 1), "b");
 });
 
 test("empty document", () => {

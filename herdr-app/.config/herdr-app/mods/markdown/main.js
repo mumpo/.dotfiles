@@ -9,7 +9,9 @@
 // the blocks on screen are built; the cursor, a Visual selection and search
 // matches are painted with `highlight_range` (Insert's cursor too, over the
 // character after the caret); where there's no character to paint (an empty
-// cell, past a line's end) a blank is put into the block's text (blocks.js). The vim state
+// cell, past a line's end) a blank is put into the block's text (blocks.js). A table is
+// the exception: each row is its own item and each cell its own TextView, in columns
+// laid out here, so every row is measured and the cursor's row is found exactly. The vim state
 // machine is vim.js; edits that keep the structure are edit.js.
 //
 // A navigator on the left (ctrl-b) lists the folder's markdown files; with
@@ -25,7 +27,7 @@ import { h_flex, v_flex, Input, InputState, TextView } from "gpui-base";
 import { checking, closeOverlay, exec, focused, home, layout, nextCommand, notify, panes, props, readTextFile, run, setShared, settings, shared, spaces, theme, watchFolder, writeTextFile } from "herdr";
 import { Scroller } from "./scroller.js";
 import { fileTree, treeRows } from "./tree.js";
-import { FILL, charLen, lineOf, renderBlock } from "./blocks.js";
+import { FILL, charLen, lineOf, renderBlock, renderCell, rowHeight, tableColumns } from "./blocks.js";
 import { cellAt, locate, positions } from "./stops.js";
 import { Vim } from "./vim.js";
 import { diffLines, mapLine, merge3, remapOffset } from "./remap.js";
@@ -36,6 +38,8 @@ const PAD = 40;
 const COLUMN = 820;
 const GAP = 12;
 const LINE = 26;
+// A table cell's padding, and about how wide a character of body text is (for column widths and row heights).
+const CELL = { pad: 10, padY: 8, charW: 8, line: LINE };
 const TREE = 260;
 const TREE_ROW = 28;
 const SAVE_DELAY = 300;
@@ -299,6 +303,7 @@ export default class Markdown extends View {
     this.dirty = false;
     this.status = raw == null && !this.error ? "new" : "saved";
     this.heights.clear();
+    this.cols?.clear();
     this.scroll.top = 0;
     if (line) this.reveal(true);
     this.area = "doc";
@@ -634,10 +639,20 @@ export default class Markdown extends View {
     if (fx.help) this.keysOpen = !this.keysOpen;
     if (fx.link != null) this.linkAt(fx.link, cx);
     if (fx.half) {
-      const lines = Math.max(1, Math.floor((this.scroll.height || 600) / 2 / LINE));
-      this.vim.count = String(lines);
-      this.vim.key(fx.half > 0 ? "j" : "k", fx.half > 0 ? "j" : "k");
-      this.scroll.glide(this.scroll.top + fx.half * (this.scroll.height || 600) / 2, cx);
+      // The cursor moves as far down the page as the view does (a table row is many lines' height).
+      const half = fx.half * (this.scroll.height || 600) / 2;
+      const m = this.vim.m, line = this.vim.line();
+      let to = this.lineAt(this.lineY(line) + half);
+      // Not on a row that starts above where the view lands.
+      const top = Math.max(0, Math.min(this.scroll.top + half, this.scroll.total() - (this.scroll.height || 600)));
+      for (let i = to + 1; this.lineY(to) < top && i < m.info.length; i++) if (m.info[i].nav) to = i;
+      let n = 0;
+      for (let i = Math.min(line, to); i <= Math.max(line, to); i++) if (i !== line && m.info[i]?.nav) n++;
+      if (n) {
+        this.vim.count = String(n);
+        this.vim.key(fx.half > 0 ? "j" : "k", fx.half > 0 ? "j" : "k");
+      }
+      this.scroll.glide(this.scroll.top + half, cx);
     }
     this.reveal(Boolean(fx.center));
     cx.notify();
@@ -700,9 +715,19 @@ export default class Markdown extends View {
     const v = this.vim, m = v.m;
     if (it.blank != null) { v.click(m.info[it.blank].ins); cx.notify(); return; }
     const b = m.blocks[it.bi];
-    const h = Math.max(1, this.height(it) - GAP);
+    const h = Math.max(1, this.height(it) - this.gap(it));
     const y = (e.local_position?.y ?? 0) / zoom(), x = (e.local_position?.x ?? 0) / zoom();
     const w = Math.max(1, this.colWidth);
+    if (it.row != null) {
+      // The cell under the press, by the table's columns.
+      let k = 0;
+      for (let acc = it.cols[0]; k < it.cols.length - 1 && x >= acc; acc += it.cols[++k]);
+      const p = positions(m, it.row);
+      const q = p.find((q) => q.cell === k) ?? p[0];
+      v.click(q ? q.off : m.info[it.row].ins);
+      cx.notify();
+      return;
+    }
     const lines = [];
     for (let i = b.from; i < b.to; i++) if (m.info[i].nav && positions(m, i).length) lines.push(i);
     if (!lines.length) { v.click(m.starts[b.from]); cx.notify(); return; }
@@ -716,10 +741,7 @@ export default class Markdown extends View {
     } else {
       const line = lines[Math.min(lines.length - 1, Math.floor(fy * lines.length))];
       const p = positions(m, line);
-      if (m.info[line].kind === "table") {
-        const cell = Math.min(m.info[line].cells.length - 1, Math.floor(fx * m.info[line].cells.length));
-        off = (p.find((q) => q.cell === cell) ?? p[0]).off;
-      } else off = p[Math.min(p.length - 1, Math.floor(fx * p.length * 1.6))].off;
+      off = p[Math.min(p.length - 1, Math.floor(fx * p.length * 1.6))].off;
     }
     v.click(off);
     cx.notify();
@@ -738,9 +760,21 @@ export default class Markdown extends View {
   // ---- what's drawn ------------------------------------------------------------------
 
   // The blocks, and a stand-in for the empty line the cursor is on outside them.
+  // A table is a row per item (its header with the delimiter row), so each is measured.
   buildItems() {
     const m = this.vim.m;
-    const out = m.blocks.map((b, bi) => ({ bi, from: b.from, to: b.to, key: b.kind + ":" + m.text.slice(b.start, b.end) }));
+    this.colWidth = Math.max(200, Math.min(COLUMN, (this.scroll.width || COLUMN + 2 * PAD) - 2 * PAD));
+    const out = [];
+    m.blocks.forEach((b, bi) => {
+      if (b.kind !== "table") { out.push({ bi, from: b.from, to: b.to, key: b.kind + ":" + m.text.slice(b.start, b.end) }); return; }
+      const cols = this.columns(bi);
+      const sig = "tr:" + cols.map(Math.round).join(",") + ":";
+      for (let i = b.from; i < b.to; i++) {
+        if (i === b.from + 1) continue;
+        const head = i === b.from, to = head ? i + 2 : i + 1;
+        out.push({ bi, from: i, to, row: i, head, last: to >= b.to, cols, key: sig + (head ? "h:" : "") + m.lines[i] });
+      }
+    });
     const line = this.vim.line();
     if (m.info[line] && m.info[line].block < 0) {
       const at = out.findIndex((it) => it.from > line);
@@ -754,18 +788,69 @@ export default class Markdown extends View {
   // A block's height: measured for its text, else as its place last measured (a block
   // being typed in changes text every key), else estimated.
   height(it) {
-    return this.heights.get(it.key) ?? this.heights.get("@" + (it.bi ?? "blank")) ?? this.estimate(it);
+    return this.heights.get(it.key) ?? this.heights.get(this.place(it)) ?? this.estimate(it);
+  }
+
+  // An item's place, for its last measured height while its text changes.
+  place(it) {
+    return "@" + (it.bi ?? "blank") + (it.row != null ? ":" + it.row : "");
+  }
+
+  // The space under an item: a table's rows sit flush.
+  gap(it) {
+    return it.row != null && !it.last ? 0 : GAP;
+  }
+
+  // The lines an item draws, for a line's share of it (a table row: one).
+  span(it) {
+    return it.row != null ? 1 : Math.max(1, it.to - it.from);
+  }
+
+  // A table's column widths for the current column, kept while its text and the width are the same.
+  columns(bi) {
+    const m = this.vim.m, b = m.blocks[bi];
+    const key = this.colWidth + ":" + m.text.slice(b.start, b.end);
+    this.cols ??= new Map();
+    let cols = this.cols.get(key);
+    if (!cols) {
+      if (this.cols.size > 200) this.cols.clear();
+      cols = tableColumns(m, bi, this.colWidth, CELL);
+      this.cols.set(key, cols);
+    }
+    return cols;
   }
 
   estimate(it) {
     if (it.blank != null) return LINE + GAP;
+    if (it.row != null) return rowHeight(this.vim.m, it.row, it.cols, CELL) + (it.head ? 1 : 0) + this.gap(it);
     const b = this.vim.m.blocks[it.bi];
     const n = it.to - it.from;
     if (b.kind === "heading") return 44 + GAP;
     if (b.kind === "code" || b.kind === "front") return n * 20 + 40 + GAP;
-    if (b.kind === "table") return (n - 1) * 34 + GAP;
     if (b.kind === "hr") return 12 + GAP;
     return n * LINE + GAP;
+  }
+
+  // Where `line` is down the document (within its block, by the line's share of it).
+  lineY(line) {
+    const items = this.buildItems();
+    this.scroll.measure(items.map((it) => this.height(it)));
+    let i = items.findIndex((it) => it.to > line);
+    if (i < 0) return this.scroll.total();
+    const it = items[i];
+    if (line < it.from) return this.scroll.offsets[i];
+    return this.scroll.offsets[i] + ((line - it.from) / this.span(it)) * (this.height(it) - this.gap(it));
+  }
+
+  // The line drawn at `y` down the document.
+  lineAt(y) {
+    const items = this.items, off = this.scroll.offsets;
+    if (!items?.length) return 0;
+    let i = 0;
+    while (i + 1 < items.length && off[i + 1] <= y) i++;
+    const it = items[i];
+    const f = Math.max(0, Math.min(0.999, (y - off[i]) / Math.max(1, this.height(it) - this.gap(it))));
+    return Math.min(it.to - 1, it.from + Math.floor(f * this.span(it)));
   }
 
   // Keeps the cursor's line on screen (within its block, by the line's share of it).
@@ -775,8 +860,8 @@ export default class Markdown extends View {
     const i = items.findIndex((it) => line >= it.from && line < it.to);
     if (i < 0) return;
     const it = items[i];
-    const h = this.height(it) - GAP;
-    const n = Math.max(1, it.to - it.from);
+    const h = this.height(it) - this.gap(it);
+    const n = this.span(it);
     const y0 = ((line - it.from) / n) * h;
     this.scroll.reveal(i, { center, margin: 40, sub: [Math.max(0, y0 - 4), Math.min(h + GAP, y0 + h / n + 8)] });
   }
@@ -797,55 +882,86 @@ export default class Markdown extends View {
       here = true;
       const text = FILL + SPOT;
       content = TextView.markdown("md-blank", text).highlight_range(FILL.length, text.length, v.mode === "insert" ? c.insert : c.cursor);
+    } else if (it.row != null) {
+      here = li.block === it.bi && line >= it.from && line < it.to;
+      content = this.rowView(it, i, here, t, c);
     } else {
       const b = m.blocks[it.bi];
       here = li.block === it.bi;
-      let inject = null, cursor = null;
-      if (here) {
-        const ci = cellAt(m, line, v.cur);
-        const cell = ci >= 0 ? li.cells[ci] : null;
-        if (v.mode === "insert") {
-          // On the character after the caret, as vim draws it; past a cell's last
-          // character there is none, so a blank one is drawn there.
-          if (cell && cell.stops.includes(v.cur)) cursor = [v.cur, v.cur + charLen(m.text, v.cur)];
-          else inject = { at: v.cur, glyph: SPOT, empty: !cell || !cell.stops.length, raw: RAW.has(b.kind) };
-        } else {
-          const pos = locate(m, v.cur).pos;
-          if (pos && !pos.empty) cursor = [pos.off, pos.off + charLen(m.text, pos.off)];
-          else if (pos && b.kind !== "hr") inject = { at: pos.off, glyph: SPOT, empty: true, raw: true };
-        }
-      }
+      const { inject, cursor } = here ? this.marks(b) : {};
       const r = renderBlock(m, it.bi, inject);
-      let tv = TextView.markdown("md-tv-" + i, r.text).raw_html(false).selectable(true);
-      const paint = (a, z, color) => {
-        if (z <= b.start - 1 || a > b.end) return;
-        const x = r.toRender(Math.max(a, b.start)), y = r.toRender(Math.min(z, b.end));
-        if (y > x) tv = tv.highlight_range(x, y, color);
-      };
-      for (const [a, z] of this.selection) paint(a, z, c.sel);
-      for (const hit of this.matches) paint(hit.a, hit.b, c.match);
-      const mark = v.mode === "insert" ? c.insert : c.cursor;
-      if (cursor) paint(cursor[0], cursor[1], mark);
-      if (r.caret) tv = tv.highlight_range(r.caret[0], r.caret[1], mark);
-      content = tv.on_selection_change((sel, cx) => this.selected(r, sel, cx))
-        .on_link_click((url, cx) => this.follow(url, cx));
+      content = this.textView("md-tv-" + i, r, b.start, b.end, cursor, c);
     }
-    const h = this.height(it) - GAP;
-    const n = Math.max(1, it.to - it.from);
+    const h = this.height(it) - this.gap(it);
+    const n = this.span(it);
     const gutter = here && v.mode !== "insert";
     const sel = v.selectedLines();
     const inSel = sel && it.from <= sel[1] && it.to - 1 >= sel[0];
     return h_flex().id("md-item-" + i).w_full().justify_center()
       .on_size_change((size, cx) => {
         const hh = size.height / zoom();
-        this.heights.set("@" + (it.bi ?? "blank"), hh);
+        this.heights.set(this.place(it), hh);
         if (Math.abs((this.heights.get(it.key) ?? -1) - hh) > 0.5) { this.heights.set(it.key, hh); cx.notify(); }
       })
-      .child(div().relative().w(this.colWidth).pb(GAP)
+      .child(div().relative().w(this.colWidth).pb(this.gap(it))
         .on_mouse_down("left", (e, cx) => this.pressed(it, e, cx))
         .child(content)
         .when(gutter || inSel, (el) => el.child(div().absolute().left(-14).w(3).rounded(2).bg(inSel ? c.sel : t.accent)
           .top(inSel ? 0 : Math.max(0, ((line - it.from) / n) * h)).h(inSel ? h : Math.max(14, h / n)))));
+  }
+
+  // Where the cursor draws in block `b`: a character to paint, or a blank put into the text.
+  marks(b) {
+    const v = this.vim, m = v.m, line = v.line(), li = m.info[line];
+    let inject = null, cursor = null;
+    const ci = cellAt(m, line, v.cur);
+    const cell = ci >= 0 ? li.cells[ci] : null;
+    if (v.mode === "insert") {
+      // On the character after the caret, as vim draws it; past a cell's last
+      // character there is none, so a blank one is drawn there.
+      if (cell && cell.stops.includes(v.cur)) cursor = [v.cur, v.cur + charLen(m.text, v.cur)];
+      else inject = { at: v.cur, glyph: SPOT, empty: !cell || !cell.stops.length, raw: RAW.has(b.kind) };
+    } else {
+      const pos = locate(m, v.cur).pos;
+      if (pos && !pos.empty) cursor = [pos.off, pos.off + charLen(m.text, pos.off)];
+      else if (pos && b.kind !== "hr") inject = { at: pos.off, glyph: SPOT, empty: true, raw: true };
+    }
+    return { inject, cursor };
+  }
+
+  // The TextView for source [start, end) rendered as `r`, with the selection, matches and cursor painted.
+  textView(id, r, start, end, cursor, c) {
+    const v = this.vim;
+    let tv = TextView.markdown(id, r.text).raw_html(false).selectable(true);
+    const paint = (a, z, color) => {
+      if (z <= start - 1 || a > end) return;
+      const x = r.toRender(Math.max(a, start)), y = r.toRender(Math.min(z, end));
+      if (y > x) tv = tv.highlight_range(x, y, color);
+    };
+    for (const [a, z] of this.selection) paint(a, z, c.sel);
+    for (const hit of this.matches) paint(hit.a, hit.b, c.match);
+    const mark = v.mode === "insert" ? c.insert : c.cursor;
+    if (cursor) paint(cursor[0], cursor[1], mark);
+    if (r.caret) tv = tv.highlight_range(r.caret[0], r.caret[1], mark);
+    return tv.on_selection_change((sel, cx) => this.selected(r, sel, cx))
+      .on_link_click((url, cx) => this.follow(url, cx));
+  }
+
+  // A table row: its cells side by side in the table's columns, each its own TextView.
+  rowView(it, i, here, t, c) {
+    const m = this.vim.m, cells = m.info[it.row].cells;
+    const { inject, cursor } = here ? this.marks(m.blocks[it.bi]) : {};
+    const at = here ? cellAt(m, it.row, this.vim.cur) : -1;
+    return h_flex().w_full().items_stretch().border_b(1).border_color(t.border)
+      .when(it.head, (el) => el.border_t(1).bg(t.hover))
+      .children(it.cols.map((w, k) => {
+        const cell = cells[k];
+        const box = div().w(w).flex_none().min_w(0).px(CELL.pad).py(CELL.padY).border_r(1).border_color(t.border)
+          .when(k === 0, (el) => el.border_l(1));
+        if (!cell) return box;
+        const r = renderCell(m, cell.a, cell.b, k === at ? inject : null);
+        return box.child(this.textView(`md-tv-${i}-${k}`, r, cell.a, cell.b, cursor, c));
+      }));
   }
 
   docView(t) {
@@ -853,7 +969,6 @@ export default class Markdown extends View {
     this.selection = v.selection();
     this.matches = v.matches();
     const items = this.buildItems();
-    this.colWidth = Math.max(200, Math.min(COLUMN, (this.scroll.width || COLUMN + 2 * PAD) - 2 * PAD));
     this.scroll.measure(items.map((it) => this.height(it)));
     if (this.anchor) {
       const k = items.findIndex((it) => it.to > this.anchor.line);
