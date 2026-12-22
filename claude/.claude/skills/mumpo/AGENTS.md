@@ -59,7 +59,8 @@ claude plugin eval . --scaffold --allow-tools Write,Edit,Bash,Agent --no-publish
 
 - `--no-publish`: without it the HTML report is uploaded to claude.ai.
 - `--runs 1` for a smoke test; the default is 3 runs per arm, plus a no-plugin baseline arm.
-- `--case '<glob>'` to run one skill's or one case's tests.
+- `--eval-dir evals/<skill>` to run one skill's cases (results then go to `evals/<skill>/results/`). `--case '<glob>'` matches case names, which do not include the skill, so it only picks individual cases.
+- The run exits 1 when any case scores below `--threshold` (default 1.0), so a zero exit means every scored grader passed.
 - `--json evals/results/<name>.json` for results you can query with `jq`: `.cases[].arms.with[].graders[]` holds each verdict, `.costUsd` the cost.
 - `--keep-temp` keeps each run's folder. The transcript is at `<tracePath>` (`/private/tmp/e-*/out/trace.jsonl`) and the generated sandbox rules at `/private/tmp/e-*/config/settings.json`. The folders are read-only, so remove them with `chmod -R u+rwx` then `rm -rf`.
 
