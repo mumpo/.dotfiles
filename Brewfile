@@ -1,6 +1,8 @@
 brew "wget"
 brew "ripgrep"
 brew "mise"
+# Run by claude/.claude/skills/mumpo/bin/git: plugin eval sandboxes can't run Apple's /usr/bin/git stub
+brew "git"
 # Used by mise to verify node downloads
 brew "gpg"
 # JS runtime

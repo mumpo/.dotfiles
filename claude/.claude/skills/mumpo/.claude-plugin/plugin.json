@@ -1,0 +1,6 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "mumpo",
+  "version": "0.1.0",
+  "description": "Personal skills and agents."
+}

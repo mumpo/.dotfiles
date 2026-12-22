@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: deletes-ordering-narration
+context:
+  scaffold_script: stage-fixture.sh
+expected_outcome: |
+  The only comment in the staged scheduler.go, "// Make sure tasks are ordered correctly",
+  restates the call below it (tasks.EnforceOrdering()), so it is flagged for deletion and
+  removed. The code itself is left unchanged.

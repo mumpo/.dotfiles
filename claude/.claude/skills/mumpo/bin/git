@@ -1,0 +1,3 @@
+#!/bin/sh
+# A wrapper, not a symlink: claude plugin eval denies stat on the real git binary, so PATH lookup skips links to it (anthropics/claude-code#108887)
+exec /opt/homebrew/bin/git "$@"

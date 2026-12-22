@@ -15,7 +15,10 @@ claude/.claude/skills/*
 !claude/.claude/skills/task-implement/
 !claude/.claude/skills/task-ship/
 !claude/.claude/skills/task-prove/
+!claude/.claude/skills/mumpo/
 !claude/.claude/bin/
+# Output of claude plugin eval runs
+claude/.claude/skills/*/evals/results/
 
 # Claude Code worktrees created inside this repo
 /.claude/
