@@ -31,7 +31,7 @@ function tabName(c, ps) {
 // A chat tab has no terminal: show the icon of the agent it talks to.
 const chatProgram = (tab, ps) => {
   const agent = ps.some(p => p.tab === tab && p.mod === "chat") && shared("chat.tabagent")?.[tab];
-  return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : `icons/${agent}.svg`, tint: false } : null;
+  return agent ? { icon: agent === "claude" ? "mods/chat/claude-star.svg" : (theme().is_dark ? "mods/chat/openai.svg" : "mods/chat/openai-dark.svg"), tint: false } : null;
 };
 
 // A review tab shows the review icon.

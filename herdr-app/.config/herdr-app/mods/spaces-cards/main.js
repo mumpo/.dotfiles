@@ -45,7 +45,7 @@ const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 // The agent a tab runs, as its icon: a chat pane's (it publishes which agent it talks to), else a terminal agent's. Null: no agent.
 function agentIcon(c, ps) {
   const chat = ps.some((p) => p.tab === c.id && p.mod === "chat") && shared("chat.tabagent")?.[c.id];
-  if (chat) return { icon: chat === "claude" ? `${ICON}/claude-star.svg` : `icons/${chat}.svg`, tint: false };
+  if (chat) return { icon: chat === "claude" ? `${ICON}/claude-star.svg` : (theme().is_dark ? "mods/chat/openai.svg" : "mods/chat/openai-dark.svg"), tint: false };
   const program = ps.find((p) => p.tab === c.id && p.program?.agent)?.program;
   return program ? { icon: program.icon, tint: Boolean(program.tint) } : null;
 }

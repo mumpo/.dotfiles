@@ -41,6 +41,8 @@ function newTab(space, cwd, fork) {
   run("tab.new", {mod:"chat", name:"Chat " + slot, space, props:{space, cwd, slot, fork}});
 }
 
+const openaiIcon = () => theme().is_dark ? "mods/chat/openai.svg" : "mods/chat/openai-dark.svg";
+
 function button(label, fn, id = label) {
   const t = theme();
   return div().id(id).px(8).py(4).rounded(6).text_size(12).text_color(t.foreground)
@@ -992,7 +994,7 @@ export default class Chat extends View {
         .child(div().text_size(14).truncate().child(row.title || "Untitled"))
         .child(div().max_h(38).overflow_hidden().text_size(13).text_color(t.muted).child("Agent: " + clip(row.last, 220)))
         .child(h_flex().gap(6).items_center().text_size(12).text_color(t.dim)
-          .child(image(row.agent === "claude" ? "mods/chat/claude-star.svg" : "icons/" + row.agent + ".svg").w(14).h(14).flex_none())
+          .child(image(row.agent === "claude" ? "mods/chat/claude-star.svg" : openaiIcon()).w(14).h(14).flex_none())
           .child(div().truncate().child(meta.join("  ·  ")))));
     });
     if (!rows.length) list.child(div().px(16).py(14).text_size(13).text_color(t.dim).child(s.rows ? "No matching sessions" : "Loading…"));
@@ -1710,7 +1712,7 @@ export default class Chat extends View {
     if (this.menu === "model-picker") {
       const locked = Boolean(c?.messages.length);
       const agents = locked ? [this.agent] : this.agents;
-      const pic = a => image(a === "claude" ? "mods/chat/claude-star.svg" : "icons/" + a + ".svg");
+      const pic = a => image(a === "claude" ? "mods/chat/claude-star.svg" : openaiIcon());
       const catalog = this.catalog[this.agent];
       const selectedModel = this.options.model || c?.model || catalog?.default;
       const query = this.modelSearch.value().toLowerCase();
@@ -1872,7 +1874,7 @@ export default class Chat extends View {
         .border(1).border_color(t.border).cursor_pointer()
         .hover(s => s.bg(t.hover))
         .when(this.menu === "model-picker", el => el.bg(t.hover))
-        .child(image(this.agent === "claude" ? "mods/chat/claude-star.svg" : "icons/" + this.agent + ".svg").w(14).h(14).flex_none())
+        .child(image(this.agent === "claude" ? "mods/chat/claude-star.svg" : openaiIcon()).w(14).h(14).flex_none())
         .child(div().text_size(12).text_color(t.foreground).child(selectedModel || "Model"))
         .when(effortLabel, el => el.child(div().text_size(11).text_color(t.dim).child(effortLabel)))
         .child(div().text_size(10).text_color(t.muted).child("⌄"))
