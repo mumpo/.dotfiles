@@ -226,7 +226,7 @@ def prompt(chat, native_fork=False, plan_note=False, documents=False):
 CLAUDE_MODES = {"ask":"default", "edits":"acceptEdits", "auto":"auto", "full":"bypassPermissions", "plan":"plan"}
 # Codex has no plan sandbox of its own: plan is read-only, and its native plan mode is a separate collaborationMode.
 CODEX_MODES = {"ask":("read-only","on-request"), "edits":("workspace-write","on-request"),
-               "auto":("workspace-write","on-failure"), "full":("danger-full-access","never"),
+               "auto":("workspace-write","on-request"), "full":("danger-full-access","never"),
                "plan":("read-only","on-request")}
 
 
@@ -457,6 +457,7 @@ def codex_session(chat, port):
                     port.update("context", dict(used=usage["last"]["totalTokens"], max=usage["modelContextWindow"], categories=[]))
             elif method == "turn/started":
                 state["turn"] = data["turn"]["id"]
+                port.update("status", "Thinking…")
             elif method == "item/agentMessage/delta":
                 port.update("delta", data["delta"])
             elif method in ("item/started", "item/completed"):
@@ -467,6 +468,9 @@ def codex_session(chat, port):
                     elif item.get("text"):
                         state["last_text"] = item["text"]
                         port.update("final_text", item["text"])
+                elif item["type"] == "reasoning":
+                    if method == "item/started":
+                        port.update("status", "Thinking…")
                 elif item["type"] == "plan":
                     if method == "item/completed":
                         state["plan_text"] = item.get("text") or ""
