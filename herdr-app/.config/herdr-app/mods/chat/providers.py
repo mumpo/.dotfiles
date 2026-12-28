@@ -262,7 +262,7 @@ def codex_session(chat, port):
     (a turn can't unset one). The thread starts with the first turn: a process started for the MCP panel has none."""
     applied = {}
     state = dict(sid=None, ready=False, starting=False, turn=None, running=False, forked=False, plan=None,
-                 plan_text="", last_text="")
+                 plan_text="", last_text="", mode=None, asked=None, resumed=False)
     requests = iter(range(10, 1 << 20))
     mcp = McpPanel(port)
     # The servers' config and where each one is defined, from the last list.
@@ -294,9 +294,14 @@ def codex_session(chat, port):
             applied.clear()
             applied.update(overrides)
             params = dict(overrides, threadId=state["sid"], input=content)
-            if plan_model:
-                params["collaborationMode"] = {"mode":"plan", "settings":{
-                    "model":plan_model, "reasoning_effort":opts.get("effort"), "developer_instructions":None}}
+            # A thread keeps the collaboration mode of its last turn, so leaving plan (or resuming a thread whose mode
+            # is unknown) must say "default" outright; omitting the field would stay in plan.
+            mode_model = plan_model if plan else (opts.get("model") or next(iter(models()), None))
+            if plan_model or (state["mode"] != "default" and mode_model):
+                params["collaborationMode"] = {"mode":"plan" if plan_model else "default", "settings":{
+                    "model":mode_model, "reasoning_effort":opts.get("effort"), "developer_instructions":None}}
+            # Only a turn Codex starts confirms the mode, so a failed turn/start is retried with it again.
+            state["asked"] = "plan" if plan_model else ("default" if "collaborationMode" in params else state["mode"])
             state.update(running=True, turn=None, plan=(plan, plan_model), plan_text="", last_text="")
             request(next(requests), "turn/start", params)
 
@@ -307,7 +312,7 @@ def codex_session(chat, port):
             checkpoint = previous.get("checkpoint") if not chat["native"] else None
             applied.clear()
             applied.update(codex_overrides(opts))
-            state.update(starting=True, forked=bool(checkpoint))
+            state.update(starting=True, forked=bool(checkpoint), resumed=bool(chat["native"] or checkpoint))
             config = {"cwd":chat["cwd"]}
             if opts.get("model"):
                 config["model"] = opts["model"]
@@ -426,6 +431,8 @@ def codex_session(chat, port):
                     return housekeeping()
                 elif i == 2:
                     state["sid"] = event["result"]["thread"]["id"]
+                    # A new thread starts in default; a resumed or forked one may have been left in plan.
+                    state["mode"] = None if state["resumed"] else "default"
                     port.update("native", state["sid"])
                     if event["result"].get("model"):
                         port.update("model", event["result"]["model"])
@@ -457,6 +464,7 @@ def codex_session(chat, port):
                     port.update("context", dict(used=usage["last"]["totalTokens"], max=usage["modelContextWindow"], categories=[]))
             elif method == "turn/started":
                 state["turn"] = data["turn"]["id"]
+                state["mode"] = state["asked"]
                 port.update("status", "Thinking…")
             elif method == "item/agentMessage/delta":
                 port.update("delta", data["delta"])
@@ -473,7 +481,13 @@ def codex_session(chat, port):
                         port.update("status", "Thinking…")
                 elif item["type"] == "plan":
                     if method == "item/completed":
-                        state["plan_text"] = item.get("text") or ""
+                        text = item.get("text") or ""
+                        if state["plan"] and all(state["plan"]):
+                            state["plan_text"] = text
+                        elif text.strip():
+                            # Not asked to plan: show it rather than drop it, and don't offer an approval for it.
+                            state["last_text"] = text
+                            port.update("final_text", text)
                 elif item["type"] in ("commandExecution","fileChange","mcpToolCall","webSearch","dynamicToolCall"):
                     if method == "item/started":
                         label = item.get("command") or item["type"]

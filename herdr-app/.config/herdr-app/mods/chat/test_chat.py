@@ -770,6 +770,62 @@ class Protocol(unittest.TestCase):
         _, updates = self.codex_turn(events, False, opts)
         self.assertFalse([u for u in updates if u[0] in ("enqueue", "plan")])
 
+    def codex_modes(self, sent):
+        return [m["params"].get("collaborationMode") for m in sent if m.get("method") == "turn/start"]
+
+    def plan_turn(self, answer=True):
+        return [{"method":"turn/started","params":{"turn":{"id":"t1"}}},
+                {"method":"item/completed","params":{"item":{"id":"p","type":"plan","text":"the plan"}}},
+                {"method":"turn/completed","params":{"turn":{"id":"t1"}}}]
+
+    def test_codex_leaving_plan_after_approval_resets_the_mode_to_default(self):
+        edits = {"model":"m1", "permission":"edits"}
+        # Approving queues "Go ahead with the plan." in the previous mode; that turn is the one leaving plan.
+        events = self.plan_turn() + [{"method":"turn/started","params":{"turn":{"id":"t2"}}}, turn_of("more", edits),
+                                     {"method":"turn/completed","params":{"turn":{"id":"t2"}}}]
+        sent, _ = self.codex_turn(events, True, {"permission":"plan", "prePlan":"edits", "model":"m1"})
+        plan, default, again = self.codex_modes(sent)
+        self.assertEqual(plan["mode"], "plan")
+        self.assertEqual((default["mode"], default["settings"]["model"]), ("default", "m1"))
+        # Once Codex has started a default turn, the next one doesn't repeat it.
+        self.assertIsNone(again)
+
+    def test_codex_default_reset_is_retried_until_a_turn_starts(self):
+        edits = {"model":"m1", "permission":"edits"}
+        events = self.plan_turn() + [turn_of("go", edits), {"id":11, "error":{"message":"busy"}},
+                                     turn_of("retry", edits), {"id":12, "result":{}},
+                                     {"method":"turn/started","params":{"turn":{"id":"t2"}}},
+                                     {"method":"turn/completed","params":{"turn":{"id":"t2"}}}]
+        sent, updates = self.codex_turn(events, False, {"permission":"plan", "model":"m1"})
+        modes = [m and m["mode"] for m in self.codex_modes(sent)]
+        self.assertEqual(modes, ["plan", "default", "default"])
+
+    def test_codex_resumed_thread_starts_in_default_not_whatever_it_was_left_in(self):
+        chat = store.fresh("/tmp", "codex")
+        chat["native"] = "old"
+        chat["options"] = {"model":"m1", "permission":"edits"}
+        bridge.append_turn(chat, {"role":"user", "text":"hello"})
+        chat["job"] = "j1"
+        events = [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"old"}}},
+                  {"method":"turn/started","params":{"turn":{"id":"t1"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t1"}}}]
+        sent, _ = self.session("codex", events, chat=chat)
+        self.assertEqual([m["method"] for m in sent if m.get("method", "").startswith("thread/")], ["thread/resume"])
+        self.assertEqual(self.codex_modes(sent)[0]["mode"], "default")
+
+    def test_codex_fresh_thread_without_plan_sends_no_collaboration_mode(self):
+        sent, _ = self.session("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}},
+                                         {"method":"turn/completed","params":{"turn":{"id":"t"}}}], True, {"model":"m1"})
+        self.assertEqual(self.codex_modes(sent), [None])
+
+    def test_codex_plan_item_outside_plan_mode_is_shown_not_dropped(self):
+        events = [{"method":"item/completed","params":{"item":{"id":"p","type":"plan","text":"stray plan"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        sent, updates = self.session("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}}, *events],
+                                     True, {"permission":"edits", "model":"m1"})
+        self.assertIn(("final_text", "stray plan"), updates)
+        self.assertEqual(self.requests, [])
+
     def test_codex_plan_falls_back_to_read_only_with_a_note(self):
         events = [{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"my proposal"}}},
                   {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
