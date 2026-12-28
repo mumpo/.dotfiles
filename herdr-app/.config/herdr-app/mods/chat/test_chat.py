@@ -826,6 +826,29 @@ class Protocol(unittest.TestCase):
         self.assertIn(("final_text", "stray plan"), updates)
         self.assertEqual(self.requests, [])
 
+    def test_codex_compact_runs_its_own_request_instead_of_a_turn(self):
+        events = [{"method":"turn/started","params":{"turn":{"id":"t"}}},
+                  {"method":"item/started","params":{"item":{"id":"c","type":"contextCompaction"}}},
+                  {"method":"item/completed","params":{"item":{"id":"c","type":"contextCompaction"}}},
+                  {"method":"turn/completed","params":{"turn":{"id":"t"}}}]
+        for text in ("/compact", "/compact keep the API notes"):
+            sent, updates = self.session("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}}, *events],
+                                         True, {"model":"m1"}, text=text)
+            self.assertEqual([m["method"] for m in sent if m.get("method") in ("turn/start", "thread/compact/start")],
+                             ["thread/compact/start"])
+            self.assertEqual([m["params"] for m in sent if m.get("method") == "thread/compact/start"], [{"threadId":"c"}])
+            self.assertIn(("status", "Compacting…"), updates)
+            self.assertIsNone(self.chat["job"])
+
+    def test_claude_compact_goes_to_the_cli_as_its_own_slash_command(self):
+        sent, _ = self.run_claude([{"type":"result","result":"ok"}], text="/compact keep the API notes")
+        self.assertEqual(self.prompts(sent), ["/compact keep the API notes"])
+
+    def test_codex_text_merely_starting_like_compact_is_a_normal_turn(self):
+        sent, _ = self.session("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}},
+                                         {"method":"turn/completed","params":{"turn":{"id":"t"}}}], True, {}, text="/compaction")
+        self.assertEqual([m["method"] for m in sent if m.get("method") in ("turn/start", "thread/compact/start")], ["turn/start"])
+
     def test_codex_plan_falls_back_to_read_only_with_a_note(self):
         events = [{"method":"item/completed","params":{"item":{"type":"agentMessage","text":"my proposal"}}},
                   {"method":"turn/completed","params":{"turn":{"id":"t"}}}]

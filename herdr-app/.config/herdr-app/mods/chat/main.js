@@ -66,6 +66,7 @@ const clip = (text, n) => text.length > n ? text.slice(0, n).trimEnd() + "…" :
 const BUILTIN_COMMANDS = {
   resume: "Resume a previous conversation",
   clear: "Clear the session and start a new one",
+  compact: "Summarize the conversation to free up context",
   model: "Choose the model",
   effort: "Set the reasoning effort",
   permissions: "Change the permission mode",
@@ -519,7 +520,7 @@ export default class Chat extends View {
     });
   }
   commands() {
-    return [...new Set(["resume", "clear", "model", "effort", "permissions", "mcp", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
+    return [...new Set(["resume", "clear", "compact", "model", "effort", "permissions", "mcp", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
   }
   suggest(cx) {
     const value = this.input.value();

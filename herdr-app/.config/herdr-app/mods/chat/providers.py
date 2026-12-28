@@ -173,6 +173,7 @@ def catalog(agent, cwd):
     return {"models":choices, "commands":sorted(commands), "descriptions":descriptions, "default":next(iter(choices), None)}
 
 
+COMPACT = re.compile(r"/compact(\s|$)")
 PLAN_NOTE = "Plan mode: investigate the project and propose a plan. Do not change any files."
 
 
@@ -278,6 +279,12 @@ def codex_session(chat, port):
 
         def begin(chat):
             opts = chat["options"]
+            message = chat["messages"][-2]
+            if message["role"] == "user" and COMPACT.match(message["text"]):
+                # Codex compacts through its own request, which runs as a turn of its own; it takes no instructions.
+                state.update(running=True, turn=None, plan=None, plan_text="", last_text="", asked=state["mode"])
+                request(next(requests), "thread/compact/start", {"threadId":state["sid"]})
+                return
             plan = opts.get("permission") == "plan"
             # Native plan mode needs a model for its settings; without one, plan is read-only plus a note in the prompt.
             plan_model = (opts.get("model") or next(iter(models()), None)) if plan else None
@@ -476,6 +483,9 @@ def codex_session(chat, port):
                     elif item.get("text"):
                         state["last_text"] = item["text"]
                         port.update("final_text", item["text"])
+                elif item["type"] == "contextCompaction":
+                    if method == "item/started":
+                        port.update("status", "Compacting…")
                 elif item["type"] == "reasoning":
                     if method == "item/started":
                         port.update("status", "Thinking…")
