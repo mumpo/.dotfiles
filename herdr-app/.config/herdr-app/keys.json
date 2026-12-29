@@ -74,7 +74,13 @@
     "ctrl-k": "pane-nav.up",
     "ctrl-l": "pane-nav.right",
     "cmd-shift-r": "mod.open:review",
-    "cmd-shift-m": "mod.open:markdown"
+    "cmd-shift-m": "mod.open:markdown",
+    "ctrl-cmd-1": "activity-bar.1",
+    "ctrl-cmd-2": "activity-bar.2",
+    "ctrl-cmd-3": "activity-bar.3",
+    "ctrl-cmd-4": "activity-bar.4",
+    "ctrl-cmd-5": "activity-bar.5",
+    "ctrl-cmd-0": "activity-bar.next"
   },
   "mod:chat": {
     "cmd-x": "pane-nav.close",

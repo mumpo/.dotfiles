@@ -5,81 +5,41 @@
     "version": "0.1.15"
   },
   "type": "row",
+  "resizable": false,
   "children": [
     {
-      "id": "sidebar",
-      "type": "column",
-      "children": [
-        {
-          "id": "brand",
-          "type": "block",
-          "content": {
-            "mod": "workspace-chrome"
-          },
-          "size": {
-            "px": 42
-          },
-          "window_drag": true
-        },
-        {
-          "id": "brand-line",
-          "type": "column",
-          "children": [],
-          "size": {
-            "px": 1
-          },
-          "background": "border",
-          "resizable": false
-        },
-        {
-          "id": "spaces",
-          "type": "block",
-          "content": {
-            "mod": "spaces-cards"
-          },
-          "size": {
-            "weight": 1
-          }
-        },
-        {
-          "id": "sidebar-footer",
-          "type": "block",
-          "content": {
-            "mod": "workspace-chrome",
-            "props": {
-              "footer": true
-            }
-          },
-          "size": {
-            "px": 69
-          }
-        }
-      ],
-      "size": {
-        "px": 268
+      "id": "activity-bar",
+      "type": "block",
+      "content": {
+        "mod": "activity-bar"
       },
-      "min": 44,
-      "max": 480,
+      "size": {
+        "px": 48
+      },
       "background": "chrome",
-      "resizable": false
+      "window_drag": true
     },
     {
-      "id": "work",
-      "type": "column",
+      "id": "activities",
+      "type": "stack",
+      "active": "spaces-activity",
+      "size": {
+        "weight": 1
+      },
       "children": [
         {
-          "id": "work-body",
+          "id": "spaces-activity",
           "type": "row",
           "children": [
             {
-              "id": "main-col",
+              "id": "sidebar",
               "type": "column",
               "children": [
                 {
-                  "id": "tabs",
+                  "id": "brand",
                   "type": "block",
                   "content": {
-                    "mod": "tabs-nums"
+                    "mod": "github-chrome"
                   },
                   "size": {
                     "px": 42
@@ -87,135 +47,265 @@
                   "window_drag": true
                 },
                 {
-                  "id": "main",
+                  "id": "brand-line",
+                  "type": "column",
+                  "children": [],
+                  "size": {
+                    "px": 1
+                  },
+                  "background": "border",
+                  "resizable": false
+                },
+                {
+                  "id": "spaces",
                   "type": "block",
                   "content": {
-                    "tab": "active",
-                    "pane": {
-                      "header": {
-                        "content": {
-                          "mod": "github-pane"
-                        },
-                        "reveal": "always",
-                        "height": 30,
-                        "position": "top"
-                      },
-                      "background": "background",
-                      "border": {
-                        "width": 1,
-                        "color": "border"
-                      },
-                      "focus": {
-                        "width": 1,
-                        "color": "accent"
-                      },
-                      "radius": 0,
-                      "gap": 0,
-                      "lone": true
+                    "mod": "spaces-cards"
+                  },
+                  "size": {
+                    "weight": 1
+                  }
+                },
+                {
+                  "id": "sidebar-footer",
+                  "type": "block",
+                  "content": {
+                    "mod": "github-chrome",
+                    "props": {
+                      "footer": true
                     }
+                  },
+                  "size": {
+                    "px": 69
                   }
                 }
               ],
               "size": {
-                "weight": 1
+                "px": 268
               },
+              "min": 44,
+              "max": 480,
+              "background": "chrome",
               "resizable": false
             },
             {
-              "id": "panel",
+              "id": "work",
               "type": "column",
               "children": [
                 {
-                  "id": "panel-header",
-                  "type": "block",
-                  "content": {
-                    "mod": "right-sidebar"
-                  },
-                  "size": {
-                    "px": 42
-                  },
-                  "window_drag": true
-                },
-                {
-                  "id": "panel-body",
-                  "type": "stack",
+                  "id": "work-body",
+                  "type": "row",
                   "children": [
                     {
-                      "id": "files",
-                      "type": "block",
-                      "content": {
-                        "mod": "github-files"
-                      }
+                      "id": "main-col",
+                      "type": "column",
+                      "children": [
+                        {
+                          "id": "tabs",
+                          "type": "block",
+                          "content": {
+                            "mod": "tabs-nums"
+                          },
+                          "size": {
+                            "px": 42
+                          },
+                          "window_drag": true
+                        },
+                        {
+                          "id": "main",
+                          "type": "block",
+                          "content": {
+                            "tab": "active",
+                            "pane": {
+                              "header": {
+                                "content": {
+                                  "mod": "github-pane"
+                                },
+                                "reveal": "always",
+                                "height": 30,
+                                "position": "top"
+                              },
+                              "background": "background",
+                              "border": {
+                                "width": 1,
+                                "color": "border"
+                              },
+                              "focus": {
+                                "width": 1,
+                                "color": "accent"
+                              },
+                              "radius": 0,
+                              "gap": 0,
+                              "lone": true
+                            }
+                          }
+                        }
+                      ],
+                      "size": {
+                        "weight": 1
+                      },
+                      "resizable": false
                     },
                     {
-                      "id": "changes",
+                      "id": "panel",
+                      "type": "column",
+                      "children": [
+                        {
+                          "id": "panel-header",
+                          "type": "block",
+                          "content": {
+                            "mod": "right-sidebar"
+                          },
+                          "size": {
+                            "px": 42
+                          },
+                          "window_drag": true
+                        },
+                        {
+                          "id": "panel-body",
+                          "type": "stack",
+                          "children": [
+                            {
+                              "id": "files",
+                              "type": "block",
+                              "content": {
+                                "mod": "github-files"
+                              }
+                            },
+                            {
+                              "id": "changes",
+                              "type": "block",
+                              "content": {
+                                "mod": "gitview",
+                                "props": {
+                                  "replaces": {
+                                    "mod": "changes"
+                                  }
+                                }
+                              }
+                            },
+                            {
+                              "id": "pr",
+                              "type": "block",
+                              "content": {
+                                "mod": "pr"
+                              }
+                            }
+                          ],
+                          "active": "files",
+                          "size": {
+                            "weight": 1
+                          },
+                          "border": {
+                            "width": 1,
+                            "color": "border"
+                          },
+                          "focus": {
+                            "border": {
+                              "width": 1,
+                              "color": "accent"
+                            }
+                          }
+                        }
+                      ],
+                      "size": {
+                        "px": 368
+                      },
+                      "min": 280,
+                      "max": 900,
+                      "background": "chrome"
+                    }
+                  ],
+                  "padding": 0,
+                  "gap": 0
+                },
+                {
+                  "id": "status",
+                  "type": "block",
+                  "content": {
+                    "mod": "branch-picker"
+                  },
+                  "size": {
+                    "px": 28
+                  }
+                },
+                {
+                  "id": "pane-nav",
+                  "type": "block",
+                  "content": {
+                    "mod": "pane-nav"
+                  },
+                  "size": {
+                    "px": 0
+                  }
+                }
+              ],
+              "resizable": false
+            }
+          ]
+        },
+        {
+          "id": "dashboard-activity",
+          "type": "column",
+          "background": "chrome",
+          "children": [
+            {
+              "id": "dashboard-header",
+              "type": "block",
+              "content": {
+                "mod": "dashboard",
+                "props": {
+                  "part": "header"
+                }
+              },
+              "size": {
+                "px": 42
+              },
+              "window_drag": true
+            },
+            {
+              "id": "dashboard-body",
+              "type": "row",
+              "padding": 12,
+              "gap": 12,
+              "resizable": false,
+              "children": [
+                {
+                  "id": "dashboard-col-1",
+                  "type": "column",
+                  "gap": 12,
+                  "size": {
+                    "weight": 1
+                  },
+                  "resizable": false,
+                  "children": [
+                    {
+                      "id": "w-demo",
                       "type": "block",
                       "content": {
-                        "mod": "gitview",
+                        "mod": "dashboard",
                         "props": {
-                          "replaces": {
-                            "mod": "changes"
-                          }
+                          "widget": "demo"
                         }
                       }
                     },
                     {
-                      "id": "pr",
+                      "id": "w-demo-llm",
                       "type": "block",
                       "content": {
-                        "mod": "pr"
+                        "mod": "dashboard",
+                        "props": {
+                          "widget": "demo-llm"
+                        }
                       }
                     }
-                  ],
-                  "active": "files",
-                  "size": {
-                    "weight": 1
-                  },
-                  "border": {
-                    "width": 1,
-                    "color": "border"
-                  },
-                  "focus": {
-                    "border": {
-                      "width": 1,
-                      "color": "accent"
-                    }
-                  }
+                  ]
                 }
-              ],
-              "size": {
-                "px": 368
-              },
-              "min": 280,
-              "max": 900,
-              "background": "chrome"
+              ]
             }
-          ],
-          "padding": 0,
-          "gap": 0
-        },
-        {
-          "id": "status",
-          "type": "block",
-          "content": {
-            "mod": "branch-picker"
-          },
-          "size": {
-            "px": 28
-          }
-        },
-        {
-          "id": "pane-nav",
-          "type": "block",
-          "content": {
-            "mod": "pane-nav"
-          },
-          "size": {
-            "px": 0
-          }
+          ]
         }
-      ],
-      "resizable": false
+      ]
     }
   ],
   "background": "canvas",

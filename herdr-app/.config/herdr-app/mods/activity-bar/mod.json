@@ -1,0 +1,8 @@
+{
+  "place": "none",
+  "title": "Activity bar",
+  "palette": [
+    { "title": "Show Spaces", "command": "activity-bar.spaces", "words": "activity" },
+    { "title": "Show Dashboard", "command": "activity-bar.dashboard", "words": "activity" }
+  ]
+}
