@@ -93,6 +93,7 @@ function describeTool(tool) {
     code:"", output, diff, ...tally(diff)});
   if (tool.type === "commandExecution")
     return {kind:"command", title:tool.command || "", code:tool.command || "", output:tool.aggregatedOutput || ""};
+  if (tool.type === "contextCompaction") return {kind:"other", label:"Compacted", name:"conversation", title:"Compacted conversation", code:"", output:""};
   if (tool.type === "fileChange") {
     const changes = tool.changes || [];
     const diff = changes.flatMap(c => (c.diff || "").split("\n").filter(Boolean));

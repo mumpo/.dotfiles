@@ -838,11 +838,17 @@ class Protocol(unittest.TestCase):
                              ["thread/compact/start"])
             self.assertEqual([m["params"] for m in sent if m.get("method") == "thread/compact/start"], [{"threadId":"c"}])
             self.assertIn(("status", "Compacting…"), updates)
+            self.assertIn(("tool", ("c", {"type":"contextCompaction"})), updates)
             self.assertIsNone(self.chat["job"])
 
     def test_claude_compact_goes_to_the_cli_as_its_own_slash_command(self):
         sent, _ = self.run_claude([{"type":"result","result":"ok"}], text="/compact keep the API notes")
         self.assertEqual(self.prompts(sent), ["/compact keep the API notes"])
+
+    def test_claude_compaction_shows_as_an_action(self):
+        events = [{"type":"system","subtype":"compact_boundary","uuid":"u1"}, {"type":"result","result":""}]
+        _, updates = self.run_claude(events, text="/compact")
+        self.assertIn(("tool", ("u1", {"type":"contextCompaction"})), updates)
 
     def test_codex_text_merely_starting_like_compact_is_a_normal_turn(self):
         sent, _ = self.session("codex", [{"id":1,"result":{}}, {"id":2,"result":{"thread":{"id":"c"}}},

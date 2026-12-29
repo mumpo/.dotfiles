@@ -486,6 +486,7 @@ def codex_session(chat, port):
                 elif item["type"] == "contextCompaction":
                     if method == "item/started":
                         port.update("status", "Compacting…")
+                    port.update("tool", (item["id"], {"type":"contextCompaction"}))
                 elif item["type"] == "reasoning":
                     if method == "item/started":
                         port.update("status", "Thinking…")
@@ -931,6 +932,8 @@ def claude_session(chat, port):
                 port.update("commands", event.get("slash_commands", []))
                 if event.get("model"):
                     port.update("model", event["model"])
+            elif kind == "system" and event.get("subtype") == "compact_boundary":
+                port.update("tool", (event.get("uuid") or str(uuid.uuid4()), {"type":"contextCompaction"}))
             elif kind == "system" and event.get("subtype") == "task_started":
                 if event.get("is_backgrounded") and not event.get("owned_by_subagent"):
                     background[event["task_id"]] = dict(id=event["task_id"], type=event.get("task_type") or "",
