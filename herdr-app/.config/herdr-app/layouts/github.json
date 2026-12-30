@@ -271,6 +271,27 @@
               "resizable": false,
               "children": [
                 {
+                  "id": "dashboard-col-0",
+                  "type": "column",
+                  "gap": 12,
+                  "size": {
+                    "weight": 1
+                  },
+                  "resizable": false,
+                  "children": [
+                    {
+                      "id": "w-tasks",
+                      "type": "block",
+                      "content": {
+                        "mod": "dashboard",
+                        "props": {
+                          "widget": "tasks"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
                   "id": "dashboard-col-1",
                   "type": "column",
                   "gap": 12,

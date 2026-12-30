@@ -40,8 +40,9 @@ export function card(t, { id, title, icon, state, running, peek, onRefresh, onPe
     .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13).text_color(t.foreground).child(title))
     .child(status.text_size(11.5))
     .when(Boolean(peek), el => el.child(iconButton(t, `${id}-peek`, "mods/dashboard/icons/terminal.svg", "Watch the run", onPeek)))
-    .when(!running, el => el.child(iconButton(t, `${id}-refresh`, "mods/dashboard/icons/refresh.svg", "Refresh", onRefresh)));
-  const content = state?.data !== undefined && state?.data !== null
+    .when(!running && Boolean(onRefresh), el => el.child(iconButton(t, `${id}-refresh`, "mods/dashboard/icons/refresh.svg", "Refresh", onRefresh)));
+  // body: the widget's render of its data, or a view widget's own entity.
+  const content = body != null
     ? body
     : failed
       ? message(t, state.error, t.blocked)

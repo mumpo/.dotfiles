@@ -285,7 +285,8 @@ export default class Chat extends View {
     // A hidden copy is not rendered, so watch tab focus on a timer (which keeps running while hidden)
     // instead of render: switching back to this tab then focuses the textarea on the rising edge.
     cx.timer.every(100, cx => {
-      const tabFocused = this.tab != null && focused()?.tab === this.tab;
+      // Another activity (the Dashboard) covering Spaces counts as unfocused, so coming back is a rising edge too.
+      const tabFocused = this.tab != null && focused()?.tab === this.tab && (shared("activity.current") ?? "spaces") === "spaces";
       if (tabFocused && !this.tabFocused) {
         this.input.focus();
         if (this.follow) { this.stick = true; cx.notify(); }

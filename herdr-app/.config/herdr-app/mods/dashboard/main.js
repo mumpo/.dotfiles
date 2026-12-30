@@ -44,7 +44,9 @@ export default class Dashboard extends View {
     this.inFlight = null;
     this.busySince = null;
     this.seenRefreshAll = shared("dashboard.refreshAll") ?? 0;
-    if (checking()) return;
+    // A view widget draws and keeps its own state; the card only frames it.
+    if (this.widget.view) this.child = cx.new(this.widget.view, this.props);
+    if (checking() || !this.job) return;
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", STATE()]);
       await this.load();
@@ -58,7 +60,7 @@ export default class Dashboard extends View {
         }
       }
     });
-    if (this.job) cx.timer.every(TICK, (cx) => this.tick(cx, false));
+    cx.timer.every(TICK, (cx) => this.tick(cx, false));
   }
 
   initHeader(cx) {
@@ -141,8 +143,8 @@ export default class Dashboard extends View {
     }
     const id = this.widget.id;
     const terminal = this.job?.kind === "claude" ? jobTerminal(id) : null;
-    let body = null;
-    if (this.state?.data != null) {
+    let body = this.child ?? null;
+    if (!body && this.state?.data != null) {
       try {
         body = this.widget.render(this.state.data, { t, props: this.props, actions, cx });
       } catch (e) {
@@ -152,7 +154,7 @@ export default class Dashboard extends View {
     return div().size_full().child(card(t, {
       id, title: this.props.title ?? this.widget.title, icon: this.widget.icon,
       state: this.state, running: this.running(), peek: Boolean(terminal), body,
-      onRefresh: (cx) => this.tick(cx, true),
+      onRefresh: this.job ? (cx) => this.tick(cx, true) : null,
       onPeek: () => run("terminal.peek", { terminal }),
     }));
   }

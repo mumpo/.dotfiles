@@ -16,6 +16,9 @@ kit/jobs.js           job config, running jobs, reading caches and locks
 kit/card.js           widget chrome: title, freshness, failure, refresh, peek
 kit/actions.js        switchActivity, goToSpace, openInSpace, startAgent, openUrl
 kit/store.js          documents the dashboard owns (local tasks), compare-and-swap
+kit/todos.js          the Tasks widget's todo list operations (pure, tested by todos.test.mjs)
+editor/               the Markdown editor, a copy of mods/markdown/editor/: edit there, then
+                        run mods/markdown/sync-editor.sh (editor-sync.test.mjs checks the copy)
 widgets/index.js      the registry props.widget names
 widgets/*.js          widgets
 jobs/run-job.sh       runs a job, owns its lock, writes its cache atomically
@@ -54,6 +57,12 @@ Then add it to `widgets/index.js` and place a block in the layout. Block props
 override `every`, `at`, `days`, `timeout`, `whenHidden` and `model`.
 `props.title` overrides the title.
 
+A widget that owns its state (inputs, a document it edits) gives a `view`
+instead of `job` + `render`: a `View` class, created once per block with the
+block props and framed by the card (no freshness, no ⟳). It reads and writes
+its documents through `kit/store.js` and watches `state/dashboard/` itself.
+`widgets/tasks.js` is one; a widget can have both a `view` and a `job`.
+
 ## Jobs
 
 - Each widget copy checks every 30 s whether its job is due (`kit/schedule.js`):
@@ -87,7 +96,7 @@ override `every`, `at`, `days`, `timeout`, `whenHidden` and `model`.
 
 ```sh
 herdr-app check ~/.config/herdr-app/mods/dashboard
-node --test ~/.config/herdr-app/mods/dashboard/schedule.test.mjs
+node --test ~/.config/herdr-app/mods/dashboard/*.test.mjs
 ```
 
 The `demo` and `demo-llm` widgets exercise both job kinds. To see the failure

@@ -1,13 +1,15 @@
-// The Markdown tab's vim: modes (normal, insert, visual, visual line), counts,
+// The Markdown editor's vim: modes (normal, insert, visual, visual line), counts,
 // operators with motions and text objects, a register, undo. The text is the
 // only state; `cur` is a source offset (a position from stops.js in normal
 // mode, a caret in insert). `key(k, ch)` returns effects for the view
-// ({changed, yank, link, search, help, center, half, flush}). No host calls,
-// so `node --test` covers it.
+// ({changed, yank, link, search, help, center, half, flush}). Insert also
+// turns typed markup into blocks and runs the "/" menu (format.js). No host
+// calls, so `node --test` covers it.
 
 import { charLen, lineOf, parse } from "./blocks.js";
 import * as S from "./stops.js";
 import * as E from "./edit.js";
+import * as F from "./format.js";
 
 const UNDO = 300;
 
@@ -23,6 +25,7 @@ export class Vim {
     this.anchor = null;
     this.want = null;
     this.ins = null; // the insert session: {text, cur, saved}
+    this.menu = null; // the "/" menu: {at (the "/"), sel}
     this.pattern = null;
     this.fx = {};
     this.setText(text);
@@ -168,11 +171,13 @@ export class Vim {
     if (this.mode === "insert") this.insertKey(k, ch);
     else this.normalKey(k, ch);
     if (this.mode !== "insert" && this.mode !== "visual" && this.mode !== "vline") this.cur = this.snap(this.cur);
+    this.checkMenu();
     return this.fx;
   }
 
   insertKey(k, ch) {
     const m = this.m;
+    if (this.menu && this.menuKey(k)) return;
     switch (k) {
       case "escape": this.leaveInsert(); return;
       case "backspace": this.change(E.backspace(m, this.cur)); return;
@@ -209,7 +214,69 @@ export class Vim {
       case "ctrl-u":
       case "cmd-backspace": this.deleteBack(false); return;
     }
-    if (ch) this.change(E.insertText(m, this.cur, ch));
+    if (!ch) return;
+    if (ch === " ") {
+      const block = F.spaceMarkup(m, this.cur);
+      if (block) { this.change(block); return; }
+    }
+    if (ch === "/" && !this.menu && F.opensMenu(m, this.cur)) {
+      const at = this.cur;
+      this.change(E.insertText(m, at, "/"));
+      this.menu = { at, sel: 0 };
+      return;
+    }
+    this.change(F.typedMarkup(m, this.cur, ch) ?? E.insertText(m, this.cur, ch));
+  }
+
+  // ---- the "/" menu ------------------------------------------------------------------
+
+  // What was typed after the "/".
+  menuQuery() {
+    return this.menu ? this.text.slice(this.menu.at + 1, this.cur) : "";
+  }
+
+  menuItems() {
+    return this.menu ? F.blockMatches(this.menuQuery()) : [];
+  }
+
+  // ↑ ↓ pick, ↵ ⇥ take, Esc closes the menu (Insert stays). Other keys type into the query.
+  menuKey(k) {
+    const items = this.menuItems();
+    switch (k) {
+      case "up": case "ctrl-p": this.menu.sel = (this.menu.sel - 1 + items.length) % Math.max(1, items.length); return true;
+      case "down": case "ctrl-n": this.menu.sel = (this.menu.sel + 1) % Math.max(1, items.length); return true;
+      case "enter": case "tab":
+        if (!items.length) { this.menu = null; return false; }
+        this.pickMenu(this.menu.sel);
+        return true;
+      case "escape": this.menu = null; return true;
+    }
+    return false;
+  }
+
+  // The menu's `i`th item: the "/query" goes and the line becomes that block.
+  pickMenu(i) {
+    const item = this.menuItems()[i];
+    const menu = this.menu;
+    this.menu = null;
+    if (item && menu) this.change(F.pickBlock(this.m, menu.at, this.cur, item.kind));
+  }
+
+  // A pick with the pointer, outside a key: its effects for the view.
+  clickMenu(i) {
+    this.fx = {};
+    this.pickMenu(i);
+    return this.fx;
+  }
+
+  // The menu closes when the "/" goes, the caret leaves its line, or nothing matches a query with a space in it.
+  checkMenu() {
+    const menu = this.menu;
+    if (!menu) return;
+    const q = this.menuQuery();
+    const gone = this.mode !== "insert" || this.text[menu.at] !== "/" || this.cur <= menu.at || q.includes("\n") || lineOf(this.m, menu.at) !== this.line();
+    if (gone || (/\s/.test(q) && !this.menuItems().length)) { this.menu = null; return; }
+    menu.sel = Math.min(menu.sel, Math.max(0, this.menuItems().length - 1));
   }
 
   // ctrl-w / ctrl-u in Insert: the word before the caret, or all of the cell before it.

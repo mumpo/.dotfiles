@@ -60,7 +60,8 @@ export function backspace(m, caret) {
   if (cell) {
     const prev = cell.stops.filter((o) => o < caret).at(-1);
     if (prev !== undefined) {
-      const t = tidy(splice(s, prev, prev + charLen(s, prev)), prev);
+      const a = escapeOf(s, cell, prev);
+      const t = tidy(splice(s, a, prev + charLen(s, prev)), a);
       return { text: t.text, cur: t.p };
     }
   }
@@ -105,8 +106,14 @@ export function deleteChar(m, off) {
   const s = m.text;
   const { cell } = where(m, off);
   if (!cell || !cell.stops.includes(off)) return null;
-  const t = tidy(splice(s, off, off + charLen(s, off)), off);
+  const a = escapeOf(s, cell, off);
+  const t = tidy(splice(s, a, off + charLen(s, off)), a);
   return { text: t.text, cur: t.p };
+}
+
+// Where a character's deletion starts: at its escaping backslash, if it has one (`\#`).
+function escapeOf(s, cell, off) {
+  return off > cell.a && s[off - 1] === "\\" && !cell.stops.includes(off - 1) ? off - 1 : off;
 }
 
 // An empty paragraph after line `i` (or before line `i` with `above`), with

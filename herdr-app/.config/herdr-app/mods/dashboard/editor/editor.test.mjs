@@ -237,3 +237,80 @@ test("empty document", () => {
   keys(v, "ddu");
   assert.equal(v.text, "hello");
 });
+
+test("typed markup stays literal until the space turns it into a block", () => {
+  const v = keys(new Vim(""), "i#");
+  assert.equal(v.text, "\\#");
+  assert.equal(v.m.blocks[0].kind, "para", "not an empty heading yet");
+  keys(v, " Title");
+  assert.equal(v.text, "# Title");
+  assert.equal(v.m.blocks[0].kind, "heading");
+  for (const [typed, text, kind] of [
+    ["## Sub", "## Sub", "heading"],
+    ["- item", "- item", "list"],
+    ["* item", "- item", "list"],
+    ["3. third", "3. third", "list"],
+    ["[] task", "- [ ] task", "list"],
+    ["> said", "> said", "quote"],
+  ]) {
+    const w = keys(new Vim(""), "i" + typed);
+    assert.equal(w.text, text, typed);
+    assert.equal(w.m.blocks[0].kind, kind, typed);
+  }
+  const code = keys(new Vim(""), "i``` x");
+  assert.equal(code.text, "```\nx\n```");
+  assert.equal(code.m.blocks[0].kind, "code");
+  const hr = keys(new Vim("above\n"), "o--- below");
+  assert.deepEqual(hr.m.blocks.map((b) => b.kind), ["para", "hr", "para"]);
+  assert.equal(hr.text, "above\n\n---\nbelow\n");
+  const enter = keys(new Vim("one\n"), "o---<cr>");
+  assert.ok(enter.text.includes("\\-\\-\\-"), "Enter keeps the dashes as text");
+  assert.ok(!enter.m.blocks.some((b) => b.kind === "hr"));
+});
+
+test("markup that isn't a trigger is kept as typed", () => {
+  const v = keys(new Vim(""), "i#hashtag and -dash");
+  assert.equal(v.text, "\\#hashtag and -dash");
+  assert.equal(v.m.blocks[0].kind, "para");
+  const w = keys(new Vim(""), "i#<bs>x");
+  assert.equal(w.text, "x", "Backspace takes the escape with the character");
+  const mid = keys(new Vim("word\n"), "A # x");
+  assert.equal(mid.text, "word # x\n", "only at a line's start");
+});
+
+test("the / menu turns the line into a block", () => {
+  const v = keys(new Vim(""), "i/");
+  assert.ok(v.menu);
+  assert.equal(v.menuItems().length, 11);
+  keys(v, "head");
+  assert.deepEqual(v.menuItems().map((b) => b.kind).slice(0, 3), ["h1", "h2", "h3"]);
+  keys(v, "<down><cr>");
+  assert.equal(v.menu, null);
+  assert.equal(v.text, "## ");
+  keys(v, "Sub");
+  assert.equal(v.text, "## Sub");
+  const keep = keys(new Vim("Hello\n"), "A /todo<cr>");
+  assert.equal(keep.text, "- [ ] Hello\n", "the line's text stays");
+  const table = keys(new Vim(""), "i/table<cr>");
+  assert.equal(table.m.blocks[0].kind, "table");
+  const esc = keys(new Vim(""), "i/co<esc>");
+  assert.equal(esc.menu, null);
+  assert.equal(esc.mode, "insert", "Esc closes the menu, not Insert");
+  assert.equal(esc.text, "/co");
+  const gone = keys(new Vim(""), "i/x<bs><bs>");
+  assert.equal(gone.menu, null);
+  const nomatch = keys(new Vim(""), "i/zz q");
+  assert.equal(nomatch.menu, null);
+  const url = keys(new Vim("see\n"), "Ahttp://x");
+  assert.equal(url.menu, null, "a / inside a word types");
+  const click = keys(new Vim(""), "i/quo");
+  click.clickMenu(0);
+  assert.equal(click.text, "> ");
+});
+
+test("blocks keep away from their neighbours", () => {
+  const v = keys(new Vim("one\ntwo\nthree\n"), "j0i/h1<cr>");
+  assert.deepEqual(v.m.blocks.map((b) => b.kind), ["para", "heading", "para"]);
+  const l = keys(new Vim("- a\nb\n- c\n"), "j0i/bullet<cr>");
+  assert.deepEqual(l.m.blocks.map((b) => b.kind), ["list"], "a list item joins the list around it");
+});
