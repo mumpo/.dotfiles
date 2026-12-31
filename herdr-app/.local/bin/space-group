@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# space-group: put Herdr spaces in the Spaces sidebar's groups, for agents and scripts.
+# Changes go through $HERDR_APP_HOME/data/space-groups (inbox -> outbox), applied by
+# the spaces-cards mod, so the Herdr window must be open with that sidebar in its layout.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  space-group ls                         groups and their spaces, in sidebar order (JSON)
+  space-group add <title> [--space <id>] put a space in the group titled so (made where the space is if missing)
+  space-group rm [--space <id>]          take a space out of its group
+  space-group rename <title> <new title> rename a group
+  space-group dissolve <title>           ungroup all its spaces, leaving them in place
+The space defaults to this terminal's ($HC_TERMINAL_ID), else the one shown in Herdr.
+Space ids: `herdr-app ls`. Titles match ignoring case; each is unique per machine.
+EOF
+}
+
+home="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
+dir="$home/data/space-groups"
+
+# The space of this terminal, or of the nearest ancestor (a sub-agent has no space of its own).
+own_space() {
+  local t="${HC_TERMINAL_ID:-}" info space
+  while [ -n "$t" ]; do
+    info=$(hc get "$t" --json 2>/dev/null) || break
+    space=$(jq -r '.labels["herdr.space"] // empty' <<<"$info")
+    if [ -n "$space" ]; then echo "$space"; return; fi
+    t=$(jq -r '.parent // empty' <<<"$info")
+  done
+  herdr-app status | jq -r '.space // empty'
+}
+
+# Drops one request in the inbox and prints the answer; fails when it says no.
+send() {
+  local id="$(date +%s)-$$-$RANDOM" out
+  mkdir -p "$dir/inbox" "$dir/outbox"
+  out="$dir/outbox/$id.json"
+  printf '%s' "$1" >"$dir/inbox/$id.tmp"
+  mv "$dir/inbox/$id.tmp" "$dir/inbox/$id.json"
+  for _ in $(seq 100); do
+    if [ -s "$out" ] && jq -e . "$out" >/dev/null 2>&1; then
+      jq . "$out"
+      local ok
+      ok=$(jq -r .ok "$out")
+      rm -f "$out"
+      [ "$ok" = true ]
+      return
+    fi
+    sleep 0.1
+  done
+  rm -f "$dir/inbox/$id.json"
+  jq -n '{ok: false, error: "Herdr did not answer: is the window open with the Spaces sidebar (spaces-cards) in its layout?"}'
+  return 1
+}
+
+groups() {
+  local state='{"groups":{},"of":{}}'
+  [ -s "$home/shared.json" ] && state=$(jq -c '."space.groups" // {groups: {}, of: {}}' "$home/shared.json")
+  herdr-app ls | jq --argjson st "$state" '
+    reduce (.spaces[] | select(($st.of[.id] // null) as $g | $g != null and $st.groups[$g] != null)) as $s ([];
+      $st.of[$s.id] as $g
+      | (map(.id) | index($g)) as $i
+      | {id: $s.id, name: $s.name} as $member
+      | if $i == null
+        then . + [{id: $g, title: $st.groups[$g].title, collapsed: ($st.groups[$g].collapsed // false), machine: $s.machine, spaces: [$member]}]
+        else .[$i].spaces += [$member] end)'
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+args=() space=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --space) space="${2:?--space needs an id}"; shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    *) args+=("$1"); shift ;;
+  esac
+done
+need() { [ "${#args[@]}" -eq "$1" ] || { usage >&2; exit 2; }; }
+target() {
+  [ -n "$space" ] || space=$(own_space)
+  [ -n "$space" ] || { echo "space-group: no space: pass --space <id> (see herdr-app ls)" >&2; exit 2; }
+}
+
+case "$cmd" in
+  ls) need 0; groups ;;
+  add) need 1; target; send "$(jq -cn --arg space "$space" --arg title "${args[0]}" '{op: "add", space: $space, title: $title}')" ;;
+  rm) need 0; target; send "$(jq -cn --arg space "$space" '{op: "rm", space: $space}')" ;;
+  rename) need 2; send "$(jq -cn --arg title "${args[0]}" --arg to "${args[1]}" '{op: "rename", title: $title, to: $to}')" ;;
+  dissolve) need 1; send "$(jq -cn --arg title "${args[0]}" '{op: "dissolve", title: $title}')" ;;
+  -h | --help | help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

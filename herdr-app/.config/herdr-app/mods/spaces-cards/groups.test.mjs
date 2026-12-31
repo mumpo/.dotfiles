@@ -151,6 +151,44 @@ test("planMoves reaches the desired order", () => {
   }
 });
 
+test("request add: joins by title, else makes a group where the space is", () => {
+  const spaces = sp("a", "b", "c");
+  const made = g.request(spaces, {}, { op: "add", space: "b", title: " Epic " });
+  assert.deepEqual(made.reply, { ok: true, group: "Epic", changed: true });
+  assert.deepEqual(made.result.moves, []);
+  const joined = g.request(spaces, made.result.state, { op: "add", space: "a", title: "epic" });
+  assert.deepEqual(joined.reply, { ok: true, group: "Epic", changed: true });
+  assert.deepEqual(apply(spaces, joined.result.moves), ["b", "a", "c"]);
+  const again = g.request(spaces, made.result.state, { op: "add", space: "b", title: "EPIC" });
+  assert.deepEqual(again, { result: null, reply: { ok: true, group: "Epic", changed: false } });
+});
+
+test("request errors", () => {
+  const state = { groups: { g1: { title: "G" } }, of: { a: "g1" } };
+  const spaces = sp("a", "b");
+  for (const [req, error] of [
+    [{ op: "add", space: "zz", title: "G" }, /No space/],
+    [{ op: "add", space: "b", title: " " }, /title/],
+    [{ op: "rm", space: "b" }, /isn't in a group/],
+    [{ op: "rename", title: "nope", to: "X" }, /No group/],
+    [{ op: "dissolve", title: "nope" }, /No group/],
+    [{ op: "explode" }, /Unknown op/],
+  ]) {
+    const r = g.request(spaces, state, req);
+    assert.equal(r.result, null);
+    assert.match(r.reply.error, error);
+  }
+});
+
+test("request rm, rename, dissolve", () => {
+  const spaces = sp("a", "b", "c");
+  const state = { groups: { g1: { title: "G" }, g2: { title: "H" } }, of: { a: "g1", b: "g1", c: "g2" } };
+  assert.deepEqual(apply(spaces, g.request(spaces, state, { op: "rm", space: "a" }).result.moves), ["b", "a", "c"]);
+  assert.match(g.request(spaces, state, { op: "rename", title: "g", to: "h" }).reply.error, /already/);
+  assert.equal(g.request(spaces, state, { op: "rename", title: "g", to: "Epic" }).result.state.groups.g1.title, "Epic");
+  assert.deepEqual(g.request(spaces, state, { op: "dissolve", title: "H" }).result.state, { groups: { g1: { title: "G" } }, of: { a: "g1", b: "g1" } });
+});
+
 test("prune forgets closed spaces, not ones still loading", () => {
   const state = { groups: { g1: { title: "G" }, g2: { title: "H" } }, of: { a: "g1", b: "g2" } };
   assert.equal(g.prune(sp("a"), state, new Set(), false), null);

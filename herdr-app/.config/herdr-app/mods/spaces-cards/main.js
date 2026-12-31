@@ -8,14 +8,17 @@
 // bar. Click a header to fold it, right-click for its menu; drag spaces in and out
 // of groups and groups around (a folded group opens after a second's hover). While
 // quick jump is open every group shows open, so every space has its badge.
+// Agents change groups with the space-group CLI (~/.local/bin): it drops a request
+// in REQUESTS/inbox, this applies it and answers in REQUESTS/outbox under the same name.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, run, openOverlay, exec, theme, shared, setShared, watchFolder, window, layout, checking, machines } from "herdr";
+import { spaces, panes, run, openOverlay, exec, theme, shared, setShared, watchFolder, window, layout, checking, machines, appHome, readTextFile, writeTextFile } from "herdr";
 import * as G from "./groups.js";
 
 const ICON = "mods/spaces-cards";
 const AVATARS = `${ICON}/.avatars`;
+const REQUESTS = "data/space-groups";
 // Changes made outside Herdr (a commit in another app): looked for this often.
 const FALLBACK = 60000;
 
@@ -94,6 +97,39 @@ export default class SpacesCards extends View {
     this.pruning = false;
     if (checking()) return;
     cx.timer.every(1000, (cx) => this.poll(cx));
+    cx.spawn(async (cx) => this.inbox(cx));
+  }
+
+  // Serves space-group requests for as long as this copy lives (hidden too).
+  async inbox(cx) {
+    const root = `${appHome()}/${REQUESTS}`;
+    await exec("mkdir", ["-p", `${root}/inbox`, `${root}/outbox`]);
+    for (;;) {
+      await this.serve(root);
+      // Touching cx ends this loop once a reload has replaced the copy.
+      cx.notify();
+      try { await watchFolder(`${root}/inbox`); }
+      catch { await new Promise((done) => cx.timer.after(2000, () => done())); }
+    }
+  }
+
+  async serve(root) {
+    const ls = await exec("ls", ["-1", `${root}/inbox`]);
+    for (const name of ls.stdout.split("\n").filter((n) => n.endsWith(".json"))) {
+      const path = `${root}/inbox/${name}`;
+      const text = await readTextFile(path);
+      await exec("rm", ["-f", path]);
+      if (text === null) continue;
+      let reply;
+      try {
+        const { result, reply: r } = G.request(spaces(), shared(G.KEY), JSON.parse(text));
+        apply(result);
+        reply = r;
+      } catch (e) {
+        reply = { ok: false, error: `Bad request: ${e?.message ?? e}` };
+      }
+      await writeTextFile(`${root}/outbox/${name}`, JSON.stringify(reply), null).catch(() => {});
+    }
   }
 
   poll(cx) {

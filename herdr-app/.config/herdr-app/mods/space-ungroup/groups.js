@@ -205,6 +205,49 @@ export function drop(spaces, raw, drag, target) {
   return finish(spaces, state, insert(list, at, moving));
 }
 
+// A request from outside the UI (the space-group CLI agents use, through spaces-cards):
+//   { op: "add", space, title }  into the group titled so, made where the space is if none,
+//   { op: "rm", space }          out of its group,
+//   { op: "rename", title, to }, { op: "dissolve", title }.
+// { result, reply }: `result` as the changes above (null: nothing to apply), `reply` for the caller.
+export function request(spaces, raw, req) {
+  const state = normalize(raw);
+  const fail = (error) => ({ result: null, reply: { ok: false, error } });
+  const space = () => spaces.find((s) => s.id === req.space);
+  // Titles are unique per machine; a title on two machines needs the UI.
+  const titled = () => {
+    const found = entries(spaces, state).filter((e) => e.kind === "group" && sameTitle(e.title, req.title));
+    return found.length === 1 ? found[0] : found.length ? `More than one group is called "${clean(req.title)}".` : `No group is called "${clean(req.title)}".`;
+  };
+  switch (req?.op) {
+    case "add": {
+      if (!space()) return fail(`No space ${req.space}.`);
+      if (!clean(req.title)) return fail("A group needs a title.");
+      const result = assign(spaces, state, req.space, req.title);
+      const next = result?.state ?? state;
+      return { result, reply: { ok: true, group: next.groups[groupOf(next, req.space)].title, changed: Boolean(result) } };
+    }
+    case "rm": {
+      if (!space()) return fail(`No space ${req.space}.`);
+      const result = ungroup(spaces, state, req.space);
+      return result ? { result, reply: { ok: true } } : fail("That space isn't in a group.");
+    }
+    case "rename": {
+      const group = titled();
+      if (typeof group === "string") return fail(group);
+      const r = rename(spaces, state, group.id, req.to);
+      return r.error ? fail(r.error) : { result: { state: r.state, moves: [] }, reply: { ok: true, group: r.state.groups[group.id].title } };
+    }
+    case "dissolve": {
+      const group = titled();
+      if (typeof group === "string") return fail(group);
+      return { result: ungroupAll(state, group.id), reply: { ok: true } };
+    }
+    default:
+      return fail(`Unknown op "${req?.op}": use add, rm, rename or dissolve.`);
+  }
+}
+
 // Forgets spaces that closed: ones seen alive this session and gone now, or any
 // missing one once every machine's layout has loaded (`allReady`). Null: unchanged.
 export function prune(spaces, raw, seen, allReady) {
