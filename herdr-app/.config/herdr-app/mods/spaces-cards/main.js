@@ -3,10 +3,16 @@
 // folder name, commits to pull/push, agents per kind and other tabs; the agent tab's title;
 // the branch, with a worktree mark for linked checkouts. Click to switch,
 // right-click for the space menu. Quick jump (cmd-w) badges come from shared "quickjump".
+// Spaces can sit in one level of named groups (groups.js, shared "space.groups"): a
+// header with a caret, the title, PRs and spaces in it, its cards indented behind a
+// bar. Click a header to fold it, right-click for its menu; drag spaces in and out
+// of groups and groups around (a folded group opens after a second's hover). While
+// quick jump is open every group shows open, so every space has its badge.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, panes, run, openOverlay, exec, theme, shared, watchFolder, window, layout, checking } from "herdr";
+import { spaces, panes, run, openOverlay, exec, theme, shared, setShared, watchFolder, window, layout, checking, machines } from "herdr";
+import * as G from "./groups.js";
 
 const ICON = "mods/spaces-cards";
 const AVATARS = `${ICON}/.avatars`;
@@ -63,6 +69,15 @@ const tabStatus = (c) => shared("chat.status")?.[c.id] ?? c.status;
 const RANK = { blocked: 4, done: 3, working: 2 };
 const spaceStatus = (s) => (s.tabs ?? []).reduce((best, c) => (RANK[tabStatus(c)] ?? 0) > (RANK[best] ?? 0) ? tabStatus(c) : best, s.status);
 
+const groupState = () => G.normalize(shared(G.KEY));
+// A groups.js change: the new state, then the space.move commands that keep groups together.
+function apply(result) {
+  if (!result) return;
+  setShared(G.KEY, result.state);
+  for (const m of result.moves) run("space.move", m);
+}
+const sameTarget = (a, b) => a?.kind === b?.kind && a?.id === b?.id && Boolean(a?.after) === Boolean(b?.after);
+
 export default class SpacesCards extends View {
   init(_props, cx) {
     this.git = {}; // where() -> { name, owner, branch, ahead, behind, linked, repo } | null (not a repo)
@@ -70,10 +85,13 @@ export default class SpacesCards extends View {
     this.pending = new Set();
     this.watching = new Set();
     this.avatars = {}; // owner -> "ready" | "missing" | "loading"
-    this.press = null; // left press on a card: { id, x, y }
-    this.drag = null; // id of the space being dragged
-    this.over = null; // id of the space under the pointer while dragging
+    this.press = null; // left press on a card or a group header: { drag: { kind, id }, x, y }
+    this.drag = null; // what is being dragged: { kind: "space" | "group", id }
+    this.over = null; // where it would land (a groups.js drop target) and whether it can: { kind, id, after, ok }
+    this.expand = null; // a folded group hovered while dragging a space: { id, task } opens it after a second
     this.moved = false; // a drag happened since the last press: swallow its click
+    this.seen = new Set(); // spaces seen alive this session: one gone now was closed
+    this.pruning = false;
     if (checking()) return;
     cx.timer.every(1000, (cx) => this.poll(cx));
   }
@@ -197,7 +215,7 @@ export default class SpacesCards extends View {
       .text_size(11).font_semibold().flex().items_center().justify_center().child(label);
   }
 
-  card(s, i, ps, t) {
+  card(s, ps, t) {
     const g = this.git[where(s, ps)] ?? null;
     const tabs = s.tabs ?? [];
     const icons = new Map(tabs.map((c) => [c.id, agentIcon(c, ps)]));
@@ -214,23 +232,18 @@ export default class SpacesCards extends View {
       .child(div().child(String(n)))
       .child(tint ? svg(icon).size(12) : image(icon).size(12));
     const stop = (_e, cx) => cx.stop_propagation();
-    // Drop target: only within the dragged space's machine, as space.move does.
-    const from = this.drag ? spaces().findIndex((x) => x.id === this.drag) : -1;
-    const target = this.drag && this.over === s.id && s.id !== this.drag;
-    const after = target && from < i;
+    // Drop target: only within the dragged space's machine, as space.move does (groups.js refuses the rest).
+    const target = this.over?.ok && this.over.kind === "space" && this.over.id === s.id;
+    const after = target && this.over.after;
+    const dragged = this.drag?.kind === "space" && this.drag.id === s.id;
     return v_flex().id(`space-${s.id}`).relative().flex_none().px(10).py(8).gap(3).rounded(8).cursor_pointer()
       .when(s.active, (el) => el.bg(t.selected))
       .when(!s.active && !this.drag, (el) => el.hover((st) => st.bg(t.hover)))
-      .when(this.drag === s.id, (el) => el.opacity(0.5))
-      .on_mouse_down("left", (e) => { this.moved = false; this.press = { id: s.id, x: e.position.x, y: e.position.y }; })
-      .on_mouse_move((_e, cx) => {
-        if (!this.drag || this.over === s.id) return;
-        const dragged = spaces().find((x) => x.id === this.drag);
-        this.over = (dragged?.machine ?? null) === (s.machine ?? null) ? s.id : null;
-        cx.notify();
-      })
+      .when(dragged, (el) => el.opacity(0.5))
+      .on_mouse_down("left", (e) => { this.moved = false; this.press = { drag: { kind: "space", id: s.id }, x: e.position.x, y: e.position.y }; })
+      .on_mouse_move((e, cx) => this.hover({ kind: "space", id: s.id, after: e.local_position.y > e.bounds.height / 2 }, cx))
       .on_click(() => { if (!this.moved) run("space.select", { id: s.id }); })
-      .on_mouse_down("right", (_e, cx) => { stop(_e, cx); openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } }); })
+      .on_mouse_down("right", (_e, cx) => { stop(_e, cx); openOverlay({ mod: "space-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: s.id } } }); })
       .child(h_flex().gap(8).items_center().text_size(12.5).text_color(t.muted)
         .child(this.badge(s, t) ?? this.mark(g, t))
         .child(div().flex_1().min_w(0).truncate().child(s.named ? s.name : g?.name ?? base(place(s, ps))))
@@ -250,7 +263,73 @@ export default class SpacesCards extends View {
           .on_mouse_down("left", stop)
           .on_click((_e, cx) => { stop(_e, cx); cx.open_url(g.pr.url); })
           .child(svg(`${ICON}/pr.svg`).size(12).flex_none())))))
-      .when(target, (el) => el.child(div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2))));
+      .when(target, (el) => el.child(this.dropLine(t, after)));
+  }
+
+  dropLine(t, after) {
+    return div().absolute().left(6).right(6).h(2).rounded(1).bg(t.accent).when(after, (d) => d.bottom(-2)).when(!after, (d) => d.top(-2));
+  }
+
+  groupHeader(e, ps, t, open) {
+    const target = this.over?.ok && this.over.kind === "header" && this.over.id === e.id;
+    // A space dropped on the bottom half goes into the group: a ring, not a line.
+    const into = target && this.over.after && this.drag?.kind === "space";
+    const prs = e.members.filter((s) => this.git[where(s, ps)]?.pr).length;
+    const current = e.members.some((s) => s.active);
+    const holdsActive = !open && current;
+    // pl(2) + the 1px border puts the 14px caret's middle at 10: over the members' bar.
+    return h_flex().id(`group-${e.id}`).relative().flex_none().h(32).pl(2).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+      .border_1().border_color(into ? t.accent : "#00000000")
+      .when(holdsActive, (el) => el.bg(t.selected))
+      .when(!holdsActive && !this.drag, (el) => el.hover((st) => st.bg(t.hover)))
+      .when(this.drag?.kind === "group" && this.drag.id === e.id, (el) => el.opacity(0.5))
+      .on_mouse_down("left", (ev) => { this.moved = false; this.press = { drag: { kind: "group", id: e.id }, x: ev.position.x, y: ev.position.y }; })
+      .on_mouse_move((ev, cx) => this.hover({ kind: "header", id: e.id, after: ev.local_position.y > ev.bounds.height / 2 }, cx))
+      .on_click(() => { if (!this.moved) apply(G.setCollapsed(shared(G.KEY), e.id, !e.collapsed)); })
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        openOverlay({ mod: "space-menu", kind: "popup", width: 200, height: 82, props: { tab: "group", target: { id: e.id } } });
+      })
+      .child(svg(`${ICON}/${open ? "chevron-down" : "chevron-right"}.svg`).size(14).flex_none().text_color(t.dim))
+      // Lit only for the group holding the shown space, as a card's title is for its space.
+      .child(div().flex_1().min_w(0).truncate().text_size(13.5).font_semibold().text_color(current ? t.foreground : t.muted).child(e.title))
+      .child(h_flex().gap(8).items_center().flex_none().text_size(11.5).text_color(t.dim)
+        .when(prs > 0, (el) => el.child(h_flex().gap(2).items_center().child(svg(`${ICON}/pr.svg`).size(12)).child(String(prs))))
+        .child(div().child(String(e.members.length))))
+      .when(target && !this.over.after, (el) => el.child(this.dropLine(t, false)));
+  }
+
+  group(e, ps, t, jumping) {
+    const open = !e.collapsed || jumping;
+    // A group dropped below another lands after all of it.
+    const below = this.over?.ok && this.over.kind === "header" && this.over.id === e.id && this.over.after && this.drag?.kind === "group";
+    return v_flex().id(`grp-${e.id}`).relative().flex_none().gap(2)
+      .child(this.groupHeader(e, ps, t, open))
+      // The bar at 10, where an ungrouped card's content starts (its px(10)).
+      .when(open, (el) => el.child(v_flex().ml(10).pl(6).gap(2).border_l(1).border_color(t.border)
+        .children(e.members.map((s) => this.card(s, ps, t)))))
+      .when(below, (el) => el.child(this.dropLine(t, true)));
+  }
+
+  // The pointer is over a drop target while dragging: remember it (and whether it can take
+  // the drop), and open a folded group a second after a space starts hovering it.
+  hover(target, cx) {
+    if (!this.drag) return;
+    // A group over another group's card: it can only go after that group.
+    if (this.drag.kind === "group" && target.kind === "space") {
+      const gid = G.groupOf(groupState(), target.id);
+      if (gid) target = { kind: "header", id: gid, after: true };
+    }
+    if (sameTarget(this.over, target)) return;
+    const ok = G.drop(spaces(), shared(G.KEY), this.drag, target) !== null;
+    this.over = { ...target, ok };
+    const folded = target.kind === "header" && target.after && this.drag.kind === "space" && groupState().groups[target.id]?.collapsed;
+    if (this.expand && (!folded || this.expand.id !== target.id)) { this.expand.task.cancel(); this.expand = null; }
+    if (folded && ok && !this.expand) {
+      const id = target.id;
+      this.expand = { id, task: cx.timer.after(1000, (cx) => { this.expand = null; apply(G.setCollapsed(shared(G.KEY), id, false)); cx.notify(); }) };
+    }
+    cx.notify();
   }
 
   dragMove(e, cx) {
@@ -259,7 +338,7 @@ export default class SpacesCards extends View {
       return;
     }
     if (!this.drag && Math.hypot(e.position.x - this.press.x, e.position.y - this.press.y) > 5) {
-      this.drag = this.press.id;
+      this.drag = this.press.drag;
       this.moved = true;
       cx.notify();
     }
@@ -267,17 +346,27 @@ export default class SpacesCards extends View {
 
   dragEnd(cx) {
     const { drag, over } = this;
-    if (drag && over && over !== drag) {
-      const index = spaces().findIndex((x) => x.id === over);
-      if (index >= 0) run("space.move", { id: drag, index });
-    }
+    if (drag && over?.ok) apply(G.drop(spaces(), shared(G.KEY), drag, over));
     this.endDrag(cx);
   }
 
   endDrag(cx) {
     const had = this.drag;
-    this.press = this.drag = this.over = null;
+    this.expand?.task.cancel();
+    this.press = this.drag = this.over = this.expand = null;
     if (had) cx.notify();
+  }
+
+  // Closed spaces leave their groups, and a group left empty goes.
+  prune(list, cx) {
+    for (const s of list) this.seen.add(s.id);
+    if (checking() || this.pruning) return;
+    const ms = machines();
+    const allReady = list.length > 0 && ms.length > 0 && ms.every((m) => m.layout === "ready");
+    const next = G.prune(list, shared(G.KEY), this.seen, allReady);
+    if (!next) return;
+    this.pruning = true;
+    cx.spawn(async () => { this.pruning = false; setShared(G.KEY, next); });
   }
 
   // The rail: one avatar per space.
@@ -293,11 +382,15 @@ export default class SpacesCards extends View {
       .children([this.badge(s, t)?.absolute().top(0).left(0)].filter(Boolean));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const collapsed = narrow();
     const ps = panes();
     const list = spaces();
+    this.prune(list, cx);
+    const rows = G.entries(list, groupState());
+    const jumping = Boolean(shared("quickjump"));
+    const end = this.over?.ok && this.over.kind === "end";
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .child(h_flex().h(31).flex_none().pl(16).pr(10).items_center().justify_between().text_size(11.5).text_color(t.dim)
         .when(collapsed, (el) => el.px(0).justify_center())
@@ -308,6 +401,12 @@ export default class SpacesCards extends View {
         .when(collapsed, (el) => el.items_center())
         .on_window_mouse_move((e, cx) => this.dragMove(e, cx))
         .on_window_mouse_up("left", (_e, cx) => this.dragEnd(cx))
-        .children(list.map((s, i) => collapsed ? this.cell(s, ps, t) : this.card(s, i, ps, t))));
+        .when(collapsed, (el) => el.children(G.flatten(rows).map((s) => this.cell(s, ps, t))))
+        .when(!collapsed, (el) => el
+          .children(rows.map((e) => e.kind === "space" ? this.card(e.space, ps, t) : this.group(e, ps, t, jumping)))
+          // Below everything: a drop here leaves the space (or group) last, ungrouped.
+          .child(div().id("spaces-end").relative().flex_1().min_h(28)
+            .on_mouse_move((_e, cx) => this.hover({ kind: "end" }, cx))
+            .when(end, (d) => d.child(this.dropLine(t, false))))));
   }
 }

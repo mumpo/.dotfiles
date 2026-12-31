@@ -1,10 +1,14 @@
 // Quick jump: while open, the sidebar's spaces wear short letter badges (published
 // in shared "quickjump", drawn by spaces-cards) and this popup captures the keys.
 // Typing a badge jumps to that space; a letter that starts no badge closes it.
+// Badges follow the sidebar's order with every space group open (spaces-cards shows
+// them open while this is up); jumping into a folded group leaves it open.
+// groups.js is a copy of mods/spaces-cards/groups.js (run its sync-groups.sh).
 
 import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { props, theme, layout, spaces, run, closeOverlay, shared, setShared } from "herdr";
+import * as G from "./groups.js";
 
 // Digits first, then letters: the first nine spaces are 1..9, then a, b, c...
 const ALPHABET = "123456789abcdefghijklmnopqrstuvwxyz";
@@ -39,7 +43,7 @@ export default class QuickJump extends View {
     const side = find(layout(), "sidebar");
     this.restore = { hidden: Boolean(side?.hidden) };
     if (side?.hidden) run("layout.show", { id: "sidebar" });
-    this.labels = labels(spaces());
+    this.labels = labels(G.flatten(G.entries(spaces(), G.normalize(shared(G.KEY)))));
     this.publish();
   }
 
@@ -61,6 +65,9 @@ export default class QuickJump extends View {
     if (!hits.length) return this.done();
     const exact = hits.find(([, l]) => l === next);
     if (exact) {
+      const gid = G.groupOf(G.normalize(shared(G.KEY)), exact[0]);
+      const opened = gid && G.setCollapsed(shared(G.KEY), gid, false);
+      if (opened) setShared(G.KEY, opened.state);
       run("space.select", { id: exact[0] });
       return this.done();
     }

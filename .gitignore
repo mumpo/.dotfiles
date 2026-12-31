@@ -103,6 +103,9 @@ herdr-app/.config/herdr-app/mods/project-clone/*.d.ts
 !herdr-app/.config/herdr-app/mods/right-sidebar/
 !herdr-app/.config/herdr-app/mods/spaces-cards/
 herdr-app/.config/herdr-app/mods/spaces-cards/.avatars/
+!herdr-app/.config/herdr-app/mods/space-group/
+!herdr-app/.config/herdr-app/mods/space-ungroup/
+!herdr-app/.config/herdr-app/mods/space-menu/
 !herdr-app/.config/herdr-app/mods/pane-nav/
 !herdr-app/.config/herdr-app/mods/pr/
 herdr-app/.config/herdr-app/mods/pr/avatars/
