@@ -20,6 +20,16 @@
       "window_drag": true
     },
     {
+      "id": "pane-nav",
+      "type": "block",
+      "content": {
+        "mod": "pane-nav"
+      },
+      "size": {
+        "px": 0
+      }
+    },
+    {
       "id": "activities",
       "type": "stack",
       "active": "spaces-activity",
@@ -227,16 +237,6 @@
                   },
                   "size": {
                     "px": 28
-                  }
-                },
-                {
-                  "id": "pane-nav",
-                  "type": "block",
-                  "content": {
-                    "mod": "pane-nav"
-                  },
-                  "size": {
-                    "px": 0
                   }
                 }
               ],

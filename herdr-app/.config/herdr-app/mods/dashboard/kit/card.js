@@ -26,7 +26,8 @@ export function message(t, text, color) {
 }
 
 // state: the cache file (or null before the first run); running: a run is in flight.
-export function card(t, { id, title, icon, state, running, peek, onRefresh, onPeek, body }) {
+// focused: the widget with the keyboard, its body outlined in the accent.
+export function card(t, { id, title, icon, state, running, peek, focused, onRefresh, onPeek, body }) {
   const failed = state && state.ok === false;
   const status = running
     ? h_flex().gap(5).items_center().text_color(t.working)
@@ -50,6 +51,6 @@ export function card(t, { id, title, icon, state, running, peek, onRefresh, onPe
   // The header sits bare on the dashboard's own chrome; only the body is a framed surface.
   return v_flex().id(`card-${id}`).size_full()
     .child(header)
-    .child(div().id(`${id}-body`).flex_1().min_h(0).bg(t.background).border(1).border_color(t.border).rounded(8)
+    .child(div().id(`${id}-body`).flex_1().min_h(0).bg(t.background).border(1).border_color(focused ? t.accent : t.border).rounded(8)
       .overflow_hidden().overflow_y_scrollbar().child(content));
 }

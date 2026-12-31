@@ -1,7 +1,8 @@
 // ctrl-h/j/k/l: hand the key to nvim when it is in front of the focused
 // terminal (it moves between its own splits and crosses to herdr at an edge),
 // else move pane focus. Lives in a zero-size layout block so key commands
-// (`pane-nav.left`, ...) reach it without opening an overlay.
+// (`pane-nav.left`, ...) reach it without opening an overlay. The block sits in
+// the root row, outside the activities stack, so the keys work in every activity.
 
 import { View, div } from "gpui-kit";
 import { exec, focused, nextCommand, panes, run, shared, spaces } from "herdr";
@@ -10,6 +11,11 @@ const KEYS = { left: "ctrl+h", down: "ctrl+j", up: "ctrl+k", right: "ctrl+l" };
 const VIM = /^g?(view|l?n?vim?x?)(diff)?$/;
 
 async function go(direction) {
+  // The Dashboard moves between its own widgets (pane.go doesn't reach them).
+  if (shared("activity.current") === "dashboard") {
+    run(`dashboard.${direction}`);
+    return;
+  }
   const terminal = focused()?.terminal;
   try {
     const info = terminal ? JSON.parse((await exec("hc", ["get", terminal])).stdout) : null;

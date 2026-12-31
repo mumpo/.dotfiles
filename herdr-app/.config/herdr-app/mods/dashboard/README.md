@@ -17,6 +17,9 @@ kit/card.js           widget chrome: title, freshness, failure, refresh, peek
 kit/actions.js        switchActivity, goToSpace, openInSpace, startAgent, openUrl
 kit/store.js          documents the dashboard owns (local tasks), compare-and-swap
 kit/todos.js          the Tasks widget's todo list operations (pure, tested by todos.test.mjs)
+kit/focus.js          the focused widget (accent border), moved with ctrl+h/j/k/l
+kit/grid.js           which widget is left/right/up/down of another, from the layout (pure, tested by grid.test.mjs)
+kit/ring.js           the Tasks widget's focus ring: Tab between areas, j/k items, h/l controls (pure, tested by ring.test.mjs)
 editor/               the Markdown editor, a copy of mods/markdown/editor/: edit there, then
                         run mods/markdown/sync-editor.sh (editor-sync.test.mjs checks the copy)
 widgets/index.js      the registry props.widget names
@@ -91,6 +94,14 @@ its documents through `kit/store.js` and watches `state/dashboard/` itself.
 - `activity.lastPane`: the pane to focus on return to Spaces.
 - `activity.badges`: `{dashboard: {<widget>: number | true | null}}`. The activity bar sums it.
 - `dashboard.refreshAll`: a timestamp; widgets refresh when it changes.
+- `dashboard.focus`: the focused widget's id (else the layout's first). It takes the
+  keyboard when picked and when the Dashboard comes up. ctrl+h/j/k/l go to `pane-nav`
+  (its block sits outside the activities stack), which sends `dashboard.left` … while
+  the Dashboard is current; every copy gets it and the focused one picks its neighbour.
+  Herdr's `pane.go` doesn't move between these blocks, and a `mod:dashboard` keys
+  section doesn't apply to them.
+  A `view` widget gets a `slot` prop and registers how it takes the keyboard with
+  `onFocus(slot, fn)`.
 
 ## Checks
 

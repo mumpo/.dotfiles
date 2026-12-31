@@ -49,16 +49,20 @@ Jira (next): `kind: "command"`, `argv: ["jobs/tasks-jira.sh"]`, `every: "10m"`, 
 - Reorder by dragging the grip, or with alt+↑/↓.
   - Moves stay within the group, and open tasks stay above done ones.
   - Moving a task in Upcoming gives it its new neighbour's date.
-- Keys, once the list has focus (click a row):
-  - ↑/↓ or j/k select.
-  - alt+↑/↓ move, space or x toggles, s schedules, and backspace deletes.
-  - Enter or o opens the page, and e opens it in the title.
-  - n or / go to the add input.
-- Keys on a page:
-  - Escape (or backspace, ←, h) goes back to the list.
-  - space or x toggles, s schedules, e edits the title, and Enter or i goes into the notes.
-  - In the title, Escape leaves it. In the notes, Escape goes to Normal and again leaves them (cmd+Enter leaves at once); `?` in Normal lists the editor's keys.
-  - A second Escape goes back to the list.
+- Keyboard first: a **focus ring** (an accent border, always shown) marks the control the keys act on (`kit/ring.js`). A click moves it to what was clicked.
+  - Tab / shift-Tab go between areas, j/k (↑/↓) between items, and h/l (←/→) between an item's controls. Enter or space activate the ringed control.
+  - The list:
+    - Areas: the add input, Today, Upcoming. j/k run through the input and every row.
+    - A row's controls: checkbox, title (rings the whole row; opens the page), schedule, delete. Escape brings the ring back to the title.
+    - Shortcuts: alt+↑/↓ move, x toggles, s schedules, backspace deletes, o opens the page, e opens it in the title, n or / go to the add input.
+    - In the add input, Tab leaves it for the next area and Escape leaves it.
+  - A page:
+    - Areas: the bar (back, ⋯), the title, the properties (Date, Status), the notes. j/k run through all of them, h/l along the bar.
+    - h past the first control, Escape or backspace go back to the list.
+    - Shortcuts: x toggles, s schedules, e edits the title, i goes into the notes.
+    - In the title, Escape or Tab leave it. In the notes, Escape goes to Normal and again leaves them (cmd+Enter leaves at once). Tab in Normal leaves them for the next area; in Insert it indents. `?` in Normal lists the editor's keys.
+  - The schedule calendar: Tab between the quick picks and the month, j/k through the picks, h/l a day and j/k a week in the month (the month follows; not before today), Enter or space pick, Escape closes.
+  - The ⋯ menu: Enter or space run its entry, Escape closes.
 - Next, for Jira: a "Jira" group (everything else, collapsed by status). Jira rows show the key, title, status pill and priority.
 
 ## Actions

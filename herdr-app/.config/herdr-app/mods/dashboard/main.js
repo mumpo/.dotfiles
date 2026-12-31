@@ -9,6 +9,7 @@ import { card, message } from "./kit/card.js";
 import { STATE, jobFor, jobTerminal, readRun, readState, runJob } from "./kit/jobs.js";
 import { isDue, parseDuration } from "./kit/schedule.js";
 import * as actions from "./kit/actions.js";
+import { DIRECTIONS, focusSlot, focusedWidget, pick, step } from "./kit/focus.js";
 import { WIDGETS } from "./widgets/index.js";
 
 const TICK = 30_000;
@@ -36,7 +37,7 @@ function publishBadge(id, value) {
 export default class Dashboard extends View {
   init(p, cx) {
     this.props = p ?? props() ?? {};
-    if (this.props.part === "header") return this.initHeader(cx);
+    if (this.props.part === "header") return;
     this.widget = WIDGETS[this.props.widget] ?? null;
     if (!this.widget) return;
     this.job = jobFor(this.widget, this.props);
@@ -44,9 +45,20 @@ export default class Dashboard extends View {
     this.inFlight = null;
     this.busySince = null;
     this.seenRefreshAll = shared("dashboard.refreshAll") ?? 0;
+    this.focus = cx.focus_handle();
+    this.slot = `${this.widget.id}-${Math.random().toString(36).slice(2)}`;
     // A view widget draws and keeps its own state; the card only frames it.
-    if (this.widget.view) this.child = cx.new(this.widget.view, this.props);
-    if (checking() || !this.job) return;
+    if (this.widget.view) this.child = cx.new(this.widget.view, { ...this.props, slot: this.slot });
+    if (checking()) return;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const c = await nextCommand();
+        if (c === "focus") this.takeFocus();
+        else if (DIRECTIONS.includes(c) && focusedWidget() === this.widget.id) step(this.widget.id, c);
+        cx.notify();
+      }
+    });
+    if (!this.job) return;
     cx.spawn(async (cx) => {
       await exec("mkdir", ["-p", STATE()]);
       await this.load();
@@ -63,15 +75,10 @@ export default class Dashboard extends View {
     cx.timer.every(TICK, (cx) => this.tick(cx, false));
   }
 
-  initHeader(cx) {
-    this.focus = cx.focus_handle();
-    if (checking()) return;
-    cx.spawn(async (cx) => {
-      for (;;) {
-        if ((await nextCommand()) === "focus") this.focus.focus();
-        cx.notify();
-      }
-    });
+  takeFocus() {
+    pick(this.widget.id);
+    if (this.child) focusSlot(this.slot);
+    else this.focus.focus();
   }
 
   async load() {
@@ -114,7 +121,7 @@ export default class Dashboard extends View {
     const now = new Date();
     const today = `${DAYS[now.getDay()]}, ${now.getDate()} ${MONTHS[now.getMonth()]}`;
     return h_flex().id("dashboard-header").size_full().pl(inset).pr(12).gap(10).items_center().bg(t.chrome)
-      .border_b(1).border_color(t.border).track_focus(this.focus)
+      .border_b(1).border_color(t.border)
       .child(div().font_semibold().text_size(13.5).text_color(t.foreground).child("Dashboard"))
       .child(div().text_size(12.5).text_color(t.muted).child(today))
       .child(div().flex_1())
@@ -127,15 +134,15 @@ export default class Dashboard extends View {
 
   render(cx) {
     const t = theme();
-    if (this.props.part === "header") {
-      // Take the keyboard from the terminal when the activity bar brings us up.
-      // Focus can't change during render, so it happens in a task right after.
-      const current = shared("activity.current") === "dashboard";
-      if (current && !this.wasCurrent && this.focus && !checking()) cx.spawn(async () => this.focus.focus());
-      this.wasCurrent = current;
-      return this.renderHeader();
-    }
+    if (this.props.part === "header") return this.renderHeader();
     if (!this.widget) return div().size_full().child(message(t, `Unknown widget "${this.props.widget}"`, t.blocked));
+    // The focused widget takes the keyboard when it becomes the one (ctrl+h/j/k/l), and from
+    // the terminal when the activity bar brings us up. Focus can't change during render, so
+    // it happens in a task right after.
+    const focused = focusedWidget() === this.widget.id;
+    const active = focused && shared("activity.current") === "dashboard";
+    if (active && !this.wasActive && !checking()) cx.spawn(async () => this.takeFocus());
+    this.wasActive = active;
     const refreshAll = shared("dashboard.refreshAll") ?? 0;
     if (refreshAll > this.seenRefreshAll) {
       this.seenRefreshAll = refreshAll;
@@ -151,8 +158,16 @@ export default class Dashboard extends View {
         body = message(t, `Render failed: ${e?.message ?? e}`, t.blocked);
       }
     }
-    return div().size_full().child(card(t, {
-      id, title: this.props.title ?? this.widget.title, icon: this.widget.icon,
+    // A press anywhere in the widget picks it; a view widget's own controls take the keyboard
+    // themselves, so the pick mustn't take it from them on the next render.
+    return div().id(`widget-${id}`).size_full().track_focus(this.focus)
+      .on_mouse_down("left", () => {
+        this.wasActive = shared("activity.current") === "dashboard";
+        pick(id);
+        if (!this.child) this.focus.focus();
+      })
+      .child(card(t, {
+      id, title: this.props.title ?? this.widget.title, icon: this.widget.icon, focused,
       state: this.state, running: this.running(), peek: Boolean(terminal), body,
       onRefresh: this.job ? (cx) => this.tick(cx, true) : null,
       onPeek: () => run("terminal.peek", { terminal }),
