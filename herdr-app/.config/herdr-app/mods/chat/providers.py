@@ -745,6 +745,8 @@ def claude_args(chat):
     for key, flag in (("model","--model"), ("effort","--effort"), ("permission","--permission-mode")):
         if opts.get(key):
             args.extend([flag, CLAUDE_MODES.get(opts[key], opts[key]) if key == "permission" else opts[key]])
+    for folder in chat.get("dirs") or []:
+        args.extend(["--add-dir", folder])
     previous = chat["messages"][-3] if len(chat["messages"]) >= 3 else {}
     checkpoint = previous.get("checkpoint") if not chat["native"] else None
     if chat["native"]:
@@ -800,6 +802,7 @@ def claude_session(chat, port):
     idle for long enough, or with "respawn" when a turn needs what the live process can't change (its effort)."""
     args, checkpoint = claude_args(chat)
     applied = {key: chat["options"].get(key) for key in ("model", "effort", "permission")}
+    folders = chat.get("dirs") or []
     cwd = chat["cwd"]
     state = dict(running=False, states=False, forked=bool(checkpoint), note=None, turns=0)
     # Tasks the agent left running past its turn (background shells and agents), by task id.
@@ -847,6 +850,9 @@ def claude_session(chat, port):
             if not chat:
                 return None
             if chat["options"].get("effort") != applied["effort"] or chat["agent"] != "claude":
+                return "respawn"
+            # Folders can only be given to a process as it starts.
+            if (chat.get("dirs") or []) != folders:
                 return "respawn"
             # A process started for the MCP panel, before this turn existed, may resume or fork the wrong session.
             if not state["turns"] and claude_args(chat)[0] != args:
