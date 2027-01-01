@@ -21,7 +21,7 @@ from store import ROOT, connect, finish, fresh, read, release, save, stop, trans
 # How long a chat's agent process stays up with nothing to do: no turn, no background task, no question pending.
 IDLE_LIMIT = float(os.environ.get("HERDR_CHAT_IDLE") or 20 * 60)
 # Updates about the reply in flight; they go nowhere once that turn was stopped or replaced.
-REPLY_UPDATES = {"paragraph", "status", "delta", "final_text", "tool", "agent", "subagent", "checkpoint", "plan",
+REPLY_UPDATES = {"paragraph", "status", "delta", "final_text", "tool", "agent", "subagent", "checkpoint", "plan", "dismissedPlan",
                  "enqueue", "error", "shell"}
 
 
@@ -75,6 +75,8 @@ class Port:
                 chat["messages"][-2].update(value)
             elif kind == "plan":
                 reply["plan"] = value
+            elif kind == "dismissedPlan":
+                reply["dismissedPlan"] = value
             elif kind == "permission":
                 chat["options"]["permission"] = value
             elif kind == "enqueue":

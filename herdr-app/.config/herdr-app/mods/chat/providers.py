@@ -519,8 +519,10 @@ def codex_session(chat, port):
                         port.update("plan", proposal)
                         port.update("enqueue", user_message("Go ahead with the plan.",
                                                             dict(turn_opts, permission=turn_opts.get("prePlan") or "ask")))
-                    elif answer["message"]:
-                        port.update("enqueue", user_message(answer["message"], dict(turn_opts)))
+                    else:
+                        port.update("dismissedPlan", proposal)
+                        if answer["message"]:
+                            port.update("enqueue", user_message(answer["message"], dict(turn_opts)))
                 return turn_over()
             return None
 
