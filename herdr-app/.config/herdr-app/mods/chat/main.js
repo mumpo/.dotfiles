@@ -159,6 +159,7 @@ const STATE_LABEL = {running: "Running", done: "Completed", failed: "Failed", st
 
 // The plan of an accepted ExitPlanMode call (a denied one comes back as an error).
 const acceptedPlan = tool => tool.name === "ExitPlanMode" && tool.tool_use_id && !tool.is_error ? tool.input?.plan || "" : "";
+const dismissedPlan = tool => tool.name === "ExitPlanMode" && tool.tool_use_id && tool.is_error ? tool.input?.plan || "" : "";
 
 function groupLabel(items) {
   const counts = new Map();
@@ -1126,15 +1127,15 @@ export default class Chat extends View {
     });
     return group.child(list);
   }
-  // The approved plan, collapsed to a one-line preview; click to read it.
-  planCard(plan, id) {
+  // The approved or dismissed plan, collapsed to a one-line preview; click to read it.
+  planCard(plan, id, dismissed = false) {
     const t = theme(), key = "plan" + id, open = this.expanded[key];
     const first = plan.split("\n").map(l => l.replace(/^[#>*\-\s]+/, "")).find(Boolean) || "";
     return v_flex().id("approved-plan-" + id).w_full().my(10).rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
       .child(h_flex().id("approved-plan-head-" + id).px(12).py(8).gap(10).items_center().cursor_pointer()
         .hover(s => s.bg(t.hover)).on_click((_, cx) => { this.expanded[key] = !open; cx.notify(); })
         .child(div().text_color(t.muted).child(svg("mods/chat/perm-plan.svg").size(16).flex_none()))
-        .child(div().text_size(13).flex_none().child("Approved plan"))
+        .child(div().text_size(13).flex_none().child(dismissed ? "Dismissed plan" : "Approved plan"))
         .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.dim).child(open ? "" : clip(first, 80)))
         .child(div().text_color(t.dim).child(svg("mods/chat/" + (open ? "chevron-down.svg" : "chevron-right.svg")).size(16).flex_none())))
       .when(open, el => el.child(div().id("approved-plan-body-" + id).px(14).pt(14).pb(12)
@@ -1165,9 +1166,9 @@ export default class Chat extends View {
         else agentGroups.push({start:pos, agents:[view]});
         continue;
       }
-      const plan = acceptedPlan(tool);
-      // The approved plan replaces its tool row and ends the group, so it sits where it was approved.
-      if (plan) groups.push({pos, items:[], raw:[], plan, closed:true, id});
+      const plan = acceptedPlan(tool) || dismissedPlan(tool);
+      // The approved or dismissed plan replaces its tool row and ends the group, so it sits where it was decided.
+      if (plan) groups.push({pos, items:[], raw:[], plan, dismissed:Boolean(dismissedPlan(tool)), closed:true, id});
       else if (last && last.pos === pos && !last.closed) { last.items.push(describe(id, tool)); last.raw.push(tool); }
       else groups.push({pos, items:[describe(id, tool)], raw:[tool], id});
     }
@@ -1198,12 +1199,13 @@ export default class Chat extends View {
       if (g.agents) box.child(this.agentsBlock(g.agents, k, msg));
       else if (g.items.length) box.child(this.actions(g.items, k,
         live && g === lastActions && g.pos >= text.trimEnd().length && g.raw.some(pending)));
-      if (g.plan) box.child(this.planCard(g.plan, k));
+      if (g.plan) box.child(this.planCard(g.plan, k, g.dismissed));
       from = Math.max(from, g.pos);
     }
     markdown(text.slice(from), key + "-end");
     // Codex proposes the plan as an item, not a tool call: its approval comes at the end of the turn.
     if (m.plan && !groups.some(g => g.plan)) box.child(this.planCard(m.plan, key + "-end"));
+    else if (m.dismissedPlan && !groups.some(g => g.plan)) box.child(this.planCard(m.dismissedPlan, key + "-end", true));
     return box;
   }
   // A fenced block: a read-only code view highlighted by the fence's language, a copy button in its corner.

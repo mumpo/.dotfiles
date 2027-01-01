@@ -767,8 +767,10 @@ class Protocol(unittest.TestCase):
         _, updates = self.codex_turn(events, dict(allow=False, message="smaller"), opts)
         queued = [v for k, v in updates if k == "enqueue"]
         self.assertEqual((queued[0]["text"], queued[0]["options"]["permission"]), ("smaller", "plan"))
+        self.assertIn(("dismissedPlan", "the plan"), updates)
         _, updates = self.codex_turn(events, False, opts)
         self.assertFalse([u for u in updates if u[0] in ("enqueue", "plan")])
+        self.assertIn(("dismissedPlan", "the plan"), updates)
 
     def codex_modes(self, sent):
         return [m["params"].get("collaborationMode") for m in sent if m.get("method") == "turn/start"]
