@@ -1187,7 +1187,7 @@ export default class Chat extends View {
       s.split(/(^`{3,}[^\n]*\n[\s\S]*?^`{3,}[ \t]*(?=\n|$))/gm).forEach((part, j) => {
         if (!part.trim()) return;
         if (j % 2) { box.child(this.codeBlock("code-" + id + "-" + j, part)); return; }
-        box.child(TextView.markdown("msg-" + id + "-" + j, part).font_family(FONT).raw_html(false).selectable(true)
+        box.child(TextView.markdown("msg-" + id + "-" + j, part).font_family(FONT).text_size(15).raw_html(false).selectable(true)
           .on_link_click((url,cx) => { if (/^https?:\/\//i.test(url)) cx.open_url(url); }));
       });
     };
@@ -1836,7 +1836,17 @@ export default class Chat extends View {
       composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
     if (shellMode) composer.child(h_flex().gap(6).items_center().text_size(12).text_color(t.ansi5)
       .child(svg("mods/chat/terminal.svg").size(13).flex_none()).child("Shell: runs here, then the agent sees the output"));
-    composer.child(Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14));
+    const textarea = Textarea.new(this.input).font_family(FONT).w_full().min_h(40).text_size(14);
+    // A textarea's placeholder is only text, so the Tab hint is drawn over it, after an invisible copy of the suggestion.
+    const suggestion = this.promptSuggestion();
+    composer.child(suggestion && this.placeholder === suggestion
+      ? div().relative().w_full().child(textarea)
+        .child(h_flex().absolute().top(0).left(0).right(0).items_center().gap(8).font_family(FONT).text_size(14)
+          .child(div().min_w(0).truncate().text_color("#00000000").child(suggestion))
+          .child(h_flex().flex_none().gap(4).px(5).py(1).items_center().rounded(4).border_1().border_color(t.border)
+            .text_size(11).text_color(t.dim)
+            .child(svg("mods/chat/tab.svg").size(11).flex_none()).child("Tab")))
+      : textarea);
     // Subagents still running in the live turn (a background one has its launch result long before it finishes).
     const subagents = c?.job ? this.allAgents().filter(a => a.state === "running").length : 0;
     const background = c?.background?.length || 0;
