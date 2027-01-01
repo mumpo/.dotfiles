@@ -1482,7 +1482,8 @@ export default class Chat extends View {
       .child(header)
       .child(div().id("agent-drawer-body").flex_1().min_h(0).px(24).overflow_y_scrollbar().track_scroll(this.drawerScroll)
         .children(body));
-    return div().id("agent-backdrop").absolute().top(0).left(0).right(0).bottom(0).bg("#00000066")
+    // The pane's 30px header row (layouts/github.json) sits above this view: reach up over it so the dimming is unbroken.
+    return div().id("agent-backdrop").absolute().top(-30).left(0).right(0).bottom(0).bg("#00000066")
       .on_mouse_down("left", (_, cx) => cx.stop_propagation())
       .on_scroll_wheel((_, cx) => cx.stop_propagation())
       .on_click((_, cx) => this.closeDrawer(cx))
