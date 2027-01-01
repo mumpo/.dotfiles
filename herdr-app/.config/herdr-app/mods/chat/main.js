@@ -205,6 +205,8 @@ export default class Chat extends View {
       const message = this.denyNote.value().trim();
       this.decide(cx, !message, {message});
     });
+    // The plan card swaps its default action while feedback is typed.
+    this.denyNote.on("change", (_, cx) => cx.notify());
     this.modelSearch.on("change", (_, cx) => cx.notify());
     // Clarifying-question cards: picked labels per question index, and an "Other" field per question.
     this.picked = {};
@@ -811,6 +813,24 @@ export default class Chat extends View {
       this.decide(cx, !message, {message});
       cx.stop_propagation();
       return;
+    }
+    // Questions: Enter moves to the next question or sends the answers, alt+left goes back.
+    if (this.chat?.approval?.name === "AskUserQuestion" && !("allow" in this.chat.approval) && !this.menu && !this.confirm) {
+      const questions = this.chat.approval.details?.questions || [];
+      const step = Math.min(this.step, Math.max(questions.length - 1, 0));
+      if (event.key === "enter" && !event.modifiers?.shift) {
+        if (step >= questions.length - 1) this.sendAnswers(questions, cx);
+        else if (this.answerOf(questions[step], step).length) this.step = step + 1;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+      if (event.key === "left" && event.modifiers?.alt && step > 0) {
+        this.step = step - 1;
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
     }
     if (!this.menu && !this.confirm) {
       if (event.key === "escape" && this.chat?.job) { this.stop(cx); cx.stop_propagation(); }
@@ -1620,6 +1640,8 @@ export default class Chat extends View {
         .child(div().child(label)).when(Boolean(hint), el => el.child(div().px(6).rounded(4).bg(t.raised).text_color(t.muted).child(hint)));
       const card = () => v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden();
       if (a.name === "ExitPlanMode") {
+        const editing = Boolean(this.denyNote.value().trim());
+        const keep = cx => this.decide(cx, false, {message: this.denyNote.value().trim()});
         approvalBox = card()
           .child(v_flex().p(14).gap(10)
             .child(h_flex().items_center().gap(10).text_size(14)
@@ -1631,9 +1653,13 @@ export default class Chat extends View {
           .child(div().h(1).bg(t.border))
           .child(h_flex().px(14).py(8).gap(6).items_center()
             .child(Input.new(this.denyNote).flex_1().text_size(13))
-            .child(div().id("plan-keep").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
-              .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false, {message: this.denyNote.value().trim()})).child("Keep planning"))
-            .child(primary("plan-approve", "Approve", cx => this.decide(cx, true))));
+            .child(editing
+              ? primary("plan-keep", "Keep planning", keep)
+              : div().id("plan-keep").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
+                .hover(s => s.text_color(t.foreground)).on_click((_, cx) => keep(cx)).child("Keep planning"))
+            .child(editing
+              ? div().id("plan-approve").px(12).py(6).rounded(8).border(2).border_color(t.border).text_size(13).text_color(t.dim).child("Approve")
+              : primary("plan-approve", "Approve", cx => this.decide(cx, true))));
       } else if (a.name === "AskUserQuestion") {
         const questions = d.questions || [];
         const ready = questions.every((q, i) => this.answerOf(q, i).length);
@@ -1673,22 +1699,22 @@ export default class Chat extends View {
           .child(div().h(1).bg(t.border))
           .child(h_flex().px(14).py(8).gap(6).items_center()
             .child(div().id("ask-skip").px(10).py(6).cursor_pointer().text_size(13).text_color(t.muted)
-              .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false)).child("Skip"))
+              .hover(s => s.text_color(t.foreground)).on_click((_, cx) => this.decide(cx, false)).child("Skip  esc"))
             .child(div().flex_1())
             .when(questions.length > 1, el => el
               .child(div().id("ask-prev").px(10).py(6).text_size(13).text_color(step > 0 ? t.muted : t.dim)
                 .when(step > 0, e => e.cursor_pointer().hover(s => s.text_color(t.foreground)).on_click((_, cx) => { this.step = step - 1; cx.notify(); }))
-                .child("← Back"))
+                .child("← Back  ⌥←"))
               .child(div().text_size(12).text_color(t.dim).child((step + 1) + " / " + questions.length)))
             .child(last
               ? h_flex().id("ask-send").px(12).py(6).rounded(8).border(2).border_color(ready ? t.foreground : t.border)
                 .text_size(13).text_color(ready ? t.foreground : t.dim)
                 .when(ready, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => this.sendAnswers(questions, cx)))
-                .child("Send answers")
+                .child("Send answers  ↵")
               : h_flex().id("ask-next").px(12).py(6).rounded(8).border(2).border_color(stepDone ? t.foreground : t.border)
                 .text_size(13).text_color(stepDone ? t.foreground : t.dim)
                 .when(stepDone, el => el.cursor_pointer().hover(s => s.bg(t.raised)).on_click((_, cx) => { this.step = step + 1; cx.notify(); }))
-                .child("Next →")));
+                .child("Next →  ↵")));
       } else approvalBox = v_flex().w_full().rounded(12).border_1().border_color(t.border).bg(t.hover).font_family(FONT).overflow_hidden()
         .child(v_flex().p(14).gap(10)
           .child(h_flex().justify_between().items_center()
