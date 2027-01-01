@@ -13,6 +13,7 @@ claude/.claude/*
 claude/.claude/skills/*
 !claude/.claude/skills/review-comments/
 !claude/.claude/skills/task-e2e/
+!claude/.claude/skills/orchestration/
 !claude/.claude/skills/mumpo/
 # Output of claude plugin eval runs
 claude/.claude/skills/*/evals/**/results/

@@ -14,6 +14,12 @@
   - `space-group add "<title>" [--space <id>]`: put a space in that group, made where the space is if missing (titles match ignoring case, so an existing title joins it)
   - `space-group rm [--space <id>]`: take a space out of its group
   - `space-group rename "<title>" "<new title>"`, `space-group dissolve "<title>"` (ungroups all its spaces, keeping them)
+- Worktree spaces: when I ask for a space per task or branch, make the worktree at `<repo>/.claude/worktrees/<slug>` on a branch named by the repo's convention (`git worktree add -b <branch> <path> <base>`), then open a space in it. Never name spaces: they show their repo's name (`.dotfiles`), and the branch and the chat or tab title say what each one is doing. A terminal space: `herdr-app do space.new --folder <worktree> [--argv '["claude"]'] [--focus false]`, without `--name`
+- Chat tabs (Claude Code or Codex in Herdr's chat mod): use the `chat-tab` CLI (it prints JSON with `ok`; tab ids: `chat-tab ls` or `herdr-app ls`):
+  - `chat-tab new --folder <dir> [--focus false]`: a new space in that folder, named after its repo, with one chat tab; `--space <id>` adds a chat tab to an existing space instead. Prints `space` and `tab`
+  - `chat-tab send --tab <id> [--agent claude|codex] [--mode ask|edits|auto|plan|full] <text | ->`: send a message as a turn, queued behind a running one (`-` reads stdin; `--agent` only applies before the chat's first message). Never send through `mods/chat/bridge.py` directly: the open view won't show it
+  - `chat-tab read --tab <id> [--all]`: title, agent, status (`working`, `blocked`, `idle`) and the last reply; `chat-tab wait --tab <id> [--timeout <s>]` returns once the turn ends or needs me; `chat-tab ls [--space <id>]`
+  - A `blocked` chat is waiting on me (an approval or a question): tell me, don't answer it for me
 
 ## Tooling for shell interactions 
 Is it about finding FILES? use 'fd' 
