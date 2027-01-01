@@ -1,9 +1,11 @@
 import { View, div, image, svg } from "gpui-kit";
 import { Textarea, TextareaState, ScrollHandle, TextView, InputState, Input, EditorState, Editor, Popover, Popup, HoverCard, h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, home, notify, panes, pickFiles,
-  nextCommand, playSound, props, run, setShared, settings, shared, spaces, theme, window } from "herdr";
+  nextCommand, playSound, props, readTextFile, run, setShared, settings, shared, spaces, theme, watchFolder, window,
+  writeTextFile } from "herdr";
 
 const FONT = "Inter Variable";
+const REQUESTS = "data/chat-requests";
 const HINT = "Ask anything, @ to mention files, / for commands";
 const nameOf = a => a === "claude" ? "Claude Code" : "Codex";
 const EFFORT_SHORT = { low: "Low", medium: "Med", high: "High", auto: "Auto" };
@@ -287,6 +289,7 @@ export default class Chat extends View {
       this.loadCatalog(cx);
       this.opened = true;
       this.takeInbox();
+      cx.spawn(async cx => this.serveRequests(cx));
     });
     this.input.focus();
     cx.spawn(async () => {
@@ -452,6 +455,57 @@ export default class Chat extends View {
     this.input.set_value(next);
     this.input.set_selected_range({start: next.length, end: next.length});
     this.input.focus();
+  }
+  // Messages the chat-tab CLI (~/.local/bin) sends this chat: it drops REQUESTS/inbox/<tab>.<id>.json, this
+  // view sends it as a turn of its own (queued behind a running one) and answers in REQUESTS/outbox under the
+  // same name. Sending through the view, not the bridge, keeps what it shows in step with the chat.
+  async serveRequests(cx) {
+    const root = appHome() + "/" + REQUESTS;
+    await exec("mkdir", ["-p", root + "/inbox", root + "/outbox"]);
+    for (;;) {
+      const waiting = await this.serveRequest(root, cx);
+      // Touching cx ends this loop once a reload has replaced the copy.
+      cx.notify();
+      if (waiting) { await cx.sleep(300); continue; }
+      try { await watchFolder(root + "/inbox"); }
+      catch { await cx.sleep(2000); }
+    }
+  }
+  // Takes this tab's oldest request, if any. True when one may still be waiting (this one, or more after it).
+  async serveRequest(root, cx) {
+    const ls = await exec("ls", ["-1", root + "/inbox"]);
+    const mine = ls.stdout.split("\n").filter(n => n.startsWith(this.tab + ".") && n.endsWith(".json")).sort();
+    if (!mine.length) return false;
+    if (this.busy || this.confirm) return true;
+    const name = mine[0], path = root + "/inbox/" + name;
+    const text = await readTextFile(path);
+    await exec("rm", ["-f", path]);
+    if (text === null) return true;
+    let reply;
+    this.busy = true; this.generation++;
+    try {
+      const r = JSON.parse(text);
+      if (typeof r.text !== "string" || !r.text.trim()) throw new Error("Nothing to send.");
+      const fresh = !this.chat.messages.length && !this.chat.native;
+      if (r.agent && r.agent !== this.agent) {
+        if (!fresh) throw new Error("This chat already talks to " + nameOf(this.agent) + ".");
+        if (!this.agents.includes(r.agent)) throw new Error(r.agent + " isn't installed.");
+        this.agent = r.agent; this.options = {}; this.publish(); this.loadCatalog(cx);
+      }
+      if (r.mode) {
+        if (!MODES.some(m => m.key === r.mode)) throw new Error("Unknown mode " + r.mode + ".");
+        this.setMode(r.mode);
+      }
+      const queued = Boolean(this.chat.job);
+      this.chat = await this.call("send", {text: r.text.trim(), images: [], files: [], agent: this.agent, options: {...this.options}});
+      if (fresh && this.currentTitle() === "Chat") this.rename(this.chat.title);
+      this.followTail();
+      reply = {ok: true, tab: this.tab, queued};
+    } catch (e) {
+      reply = {ok: false, error: String(e.message || e)};
+    } finally { this.busy = false; }
+    await writeTextFile(root + "/outbox/" + name, JSON.stringify(reply), null).catch(() => {});
+    return true;
   }
   async call(action, payload = {}, options = {}) {
     const liveTabs = ["sessions","open"].includes(action) ? spaces().flatMap(s => s.tabs.map(t => t.id)) : undefined;

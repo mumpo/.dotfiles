@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# chat-tab: open chat-mod tabs and talk to them, for agents and scripts.
+# Messages go through $HERDR_APP_HOME/data/chat-requests (inbox -> outbox), sent by the chat view
+# of that tab, so the Herdr window must be open. Reads come straight from the chat store.
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage:
+  chat-tab new --folder <dir> [--focus false]   a new space in <dir>, named after its repo, with one chat tab
+  chat-tab new --space <id> [--folder <dir>] [--focus false]
+                                                a chat tab in an existing space (folder: the space's)
+  chat-tab send --tab <id> [--agent claude|codex] [--mode ask|edits|auto|plan|full] <text | ->
+                                                send a message (- reads stdin); queued behind a running turn.
+                                                --agent only applies before the chat's first message
+  chat-tab read --tab <id> [--all]              title, agent, status and the last reply (--all: every message)
+  chat-tab wait --tab <id> [--timeout <s>]      wait until the turn ends or needs you, then read
+  chat-tab ls [--space <id>]                    chat tabs: space, tab, title, agent, status, folder
+Prints JSON. Status: working, blocked (waiting on an approval or a question), idle.
+`new` shows the tab for a moment (a chat view starts once shown); --focus false then goes back.
+Space and tab ids: `herdr-app ls`.
+EOF
+}
+
+home="${HERDR_APP_HOME:-${XDG_CONFIG_HOME:-$HOME/.config}/herdr-app}"
+dir="$home/data/chat-requests"
+db="${HERDR_CHAT_DATA:-$HOME/Library/Application Support/Herdr/chat}/sessions.sqlite"
+
+die() { jq -n --arg e "$1" '{ok: false, error: $e}'; exit 1; }
+do_() { herdr-app do "$1" "$2"; }
+valid_id() { [[ "$1" =~ ^[A-Za-z0-9_-]+$ ]] || die "Bad id: $1"; }
+sql() { sqlite3 -readonly -cmd ".timeout 5000" "$db" "$1"; }
+
+# The chat a tab shows, as stored JSON; empty when the tab has none (yet).
+chat_of() {
+  valid_id "$1"
+  sql "SELECT c.data FROM hosts h JOIN tabs t USING(slot) JOIN chats c ON c.id = t.chat WHERE h.tab = '$1' LIMIT 1"
+}
+
+summary() {
+  jq --arg tab "$1" --argjson all "$2" '
+    {ok: true, tab: $tab, title, agent, cwd,
+     status: (if .approval and (.approval | has("allow") | not) then "blocked" elif .job then "working" else "idle" end),
+     waiting_on: (if .approval and (.approval | has("allow") | not) then .approval.name else null end),
+     queued: (.queue | length)}
+    + if $all then {messages: [.messages[] | {role, text}]}
+      else {last: ([.messages[] | select(.role == "assistant")] | last | .text // null)} end'
+}
+
+repo_name() {
+  local common
+  if common=$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null); then
+    [ "$(basename "$common")" = .git ] && common=$(dirname "$common")
+    basename "$common"
+  else
+    basename "$1"
+  fi
+}
+
+cmd_new() {
+  local space="" folder="" focus=true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --space) space="${2:?}"; shift 2 ;;
+      --folder) folder="${2:?}"; shift 2 ;;
+      --focus) focus="${2:?}"; shift 2 ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$space$folder" ] || die "Give --folder, --space or both."
+  [ -z "$folder" ] || folder=$(cd "$folder" && pwd) || die "No such folder."
+  local shown slot placeholder="" tab
+  shown=$(herdr-app status)
+  slot="$(date +%s)$RANDOM$RANDOM"
+  if [ -z "$space" ]; then
+    # space.new only makes terminal tabs: start it with a placeholder, closed once the chat is up.
+    local made
+    made=$(do_ space.new "$(jq -nc --arg name "$(repo_name "$folder")" --arg folder "$folder" --arg tab "Opening chat $slot" \
+      '{name: $name, folder: $folder, machine: "", tab: $tab, argv: ["/bin/sleep", "120"]}')")
+    space=$(jq -r .space <<<"$made")
+    placeholder=$(jq -r .tab <<<"$made")
+  else
+    valid_id "$space"
+    [ -n "$folder" ] || folder=$(herdr-app ls | jq -r --arg s "$space" '.spaces[] | select(.id == $s) | .folder')
+    [ -n "$folder" ] || die "No space $space."
+    do_ space.select "$(jq -nc --arg id "$space" '{id: $id}')" >/dev/null
+  fi
+  tab=$(do_ tab.new "$(jq -nc --arg s "$space" --arg slot "$slot" --arg cwd "$folder" \
+    '{space: $s, mod: "chat", name: ("Chat " + $slot), props: {slot: $slot, cwd: $cwd, space: $s}}')" | jq -r .tab)
+  local up=""
+  for _ in $(seq 150); do
+    up=$(sql "SELECT tab FROM hosts WHERE slot = '$slot'")
+    [ -n "$up" ] && break
+    sleep 0.1
+  done
+  [ -z "$placeholder" ] || do_ tab.close "$(jq -nc --arg id "$placeholder" '{id: $id, confirmed: true}')" >/dev/null
+  if [ "$focus" = false ]; then
+    do_ space.select "$(jq -c '{id: .space}' <<<"$shown")" >/dev/null || true
+    do_ tab.select "$(jq -c '{id: .tab}' <<<"$shown")" >/dev/null || true
+  fi
+  [ -n "$up" ] || die "The chat tab $tab did not start (is the Herdr window open?)."
+  jq -n --arg space "$space" --arg tab "$tab" --arg folder "$folder" '{ok: true, space: $space, tab: $tab, folder: $folder}'
+}
+
+cmd_send() {
+  local tab="" agent="" mode="" text=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tab) tab="${2:?}"; shift 2 ;;
+      --agent) agent="${2:?}"; shift 2 ;;
+      --mode) mode="${2:?}"; shift 2 ;;
+      -) text=$(cat); shift ;;
+      *) text="$1"; shift ;;
+    esac
+  done
+  [ -n "$tab" ] || die "Give --tab."
+  valid_id "$tab"
+  [ -n "${text//[[:space:]]/}" ] || die "Nothing to send."
+  [ -n "$(chat_of "$tab")" ] || die "No chat in tab $tab."
+  local id out
+  id="$tab.$(date +%s)-$$-$RANDOM"
+  mkdir -p "$dir/inbox" "$dir/outbox"
+  out="$dir/outbox/$id.json"
+  jq -n --arg text "$text" --arg agent "$agent" --arg mode "$mode" \
+    '{text: $text} + (if $agent != "" then {agent: $agent} else {} end) + (if $mode != "" then {mode: $mode} else {} end)' \
+    >"$dir/inbox/$id.tmp"
+  mv "$dir/inbox/$id.tmp" "$dir/inbox/$id.json"
+  for _ in $(seq 300); do
+    if [ -s "$out" ] && jq -e . "$out" >/dev/null 2>&1; then
+      jq . "$out"
+      local ok
+      ok=$(jq -r .ok "$out")
+      rm -f "$out"
+      [ "$ok" = true ]
+      return
+    fi
+    sleep 0.1
+  done
+  rm -f "$dir/inbox/$id.json"
+  die "Tab $tab did not answer. A chat view starts once shown: after a restart, show it (herdr-app do tab.select --id $tab) and send again."
+}
+
+cmd_read() {
+  local tab="" all=false
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tab) tab="${2:?}"; shift 2 ;;
+      --all) all=true; shift ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$tab" ] || die "Give --tab."
+  local data
+  data=$(chat_of "$tab")
+  [ -n "$data" ] || die "No chat in tab $tab."
+  summary "$tab" "$all" <<<"$data"
+}
+
+cmd_wait() {
+  local tab="" timeout=3600
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tab) tab="${2:?}"; shift 2 ;;
+      --timeout) timeout="${2:?}"; shift 2 ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$tab" ] || die "Give --tab."
+  local start=$SECONDS data status
+  while :; do
+    data=$(chat_of "$tab")
+    [ -n "$data" ] || die "No chat in tab $tab."
+    status=$(summary "$tab" false <<<"$data" | jq -r .status)
+    if [ "$status" != working ] || [ $((SECONDS - start)) -ge "$timeout" ]; then
+      summary "$tab" false <<<"$data"
+      return
+    fi
+    sleep 2
+  done
+}
+
+cmd_ls() {
+  local space=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --space) space="${2:?}"; shift 2 ;;
+      *) die "Unknown argument: $1" ;;
+    esac
+  done
+  local stored
+  stored=$(sql "SELECT json_object('tab', h.tab, 'title', json_extract(c.data, '$.title'), 'agent', json_extract(c.data, '$.agent'),
+      'cwd', json_extract(c.data, '$.cwd'),
+      'status', CASE WHEN json_extract(c.data, '$.approval') IS NOT NULL AND json_type(c.data, '$.approval.allow') IS NULL THEN 'blocked'
+                     WHEN json_extract(c.data, '$.job') IS NOT NULL THEN 'working' ELSE 'idle' END)
+    FROM hosts h JOIN tabs t USING(slot) JOIN chats c ON c.id = t.chat" | jq -s 'map({key: .tab, value: .}) | from_entries')
+  herdr-app ls | jq --argjson chats "$stored" --arg space "$space" '
+    [.spaces[] | select($space == "" or .id == $space) | .id as $s | .tabs[] | select($chats[.id]) | {space: $s} + $chats[.id]]'
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  new) cmd_new "$@" ;;
+  send) cmd_send "$@" ;;
+  read) cmd_read "$@" ;;
+  wait) cmd_wait "$@" ;;
+  ls) cmd_ls "$@" ;;
+  -h | --help | help | "") usage ;;
+  *) usage >&2; exit 1 ;;
+esac
