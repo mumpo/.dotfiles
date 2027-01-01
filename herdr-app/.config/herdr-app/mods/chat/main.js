@@ -71,6 +71,7 @@ const BUILTIN_COMMANDS = {
   effort: "Set the reasoning effort",
   permissions: "Change the permission mode",
   mcp: "Manage MCP servers",
+  "add-dir": "Add a working directory for file access",
 };
 const MCP_DOT = {connected: "#2ea043", "needs-auth": "#e5b73b", failed: "#f85149"};
 const MCP_DETAIL = {pending: "Connecting…", "needs-auth": "Needs sign-in", failed: "Failed", disabled: "Disabled"};
@@ -522,7 +523,7 @@ export default class Chat extends View {
     });
   }
   commands() {
-    return [...new Set(["resume", "clear", "compact", "model", "effort", "permissions", "mcp", ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
+    return [...new Set(["resume", "clear", "compact", "model", "effort", "permissions", "mcp", ...(this.agent === "claude" ? ["add-dir"] : []), ...(this.catalog[this.agent]?.commands || []), ...(this.chat?.commands || [])])];
   }
   suggest(cx) {
     const value = this.input.value();
@@ -929,6 +930,15 @@ export default class Chat extends View {
     if (/^\/clear\s*$/.test(value)) return this.clear(cx);
     if (/^\/resume\s*$/.test(value)) return this.openSessions(cx);
     if (/^\/mcp\s*$/.test(value)) { this.input.set_value(""); this.menu = null; return this.toggleMcp(cx); }
+    const addDir = value.match(/^\/add-dir(?:\s+(.*))?$/);
+    if (addDir) {
+      this.menu = null; this.matches = [];
+      this.task(cx, async () => {
+        this.chat = await this.call("add_dir", {path:addDir[1] || "", agent:this.agent});
+        this.input.set_value("");
+      });
+      return;
+    }
     if (value.startsWith("!")) {
       const command = value.slice(1).trim();
       if (!command) return;
@@ -1600,6 +1610,8 @@ export default class Chat extends View {
     // Menus and popovers float above the composer instead of pushing its content down.
     const floating = [], pops = {};
     if (this.error || c?.error) composer.child(div().text_color(t.foreground).child(this.error || c.error));
+    if (c?.dirs?.length) composer.child(div().text_size(12).text_color(t.muted).truncate()
+      .child("Also working in " + c.dirs.map(d => cwdLabel(d)).join(", ")));
     if (this.confirm) composer.child(h_flex().gap(6).child("Stop the current turn and switch chats?")
       .child(button("Cancel", cx => { this.confirm = null; cx.notify(); }))
       .child(button("Stop and switch", cx => this.resume(this.confirm, true, cx))));

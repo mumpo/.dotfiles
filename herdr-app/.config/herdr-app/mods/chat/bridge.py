@@ -353,6 +353,28 @@ def refresh_worker(chat):
     return True
 
 
+def working_dir(path, chat):
+    """The folder `/add-dir` names, checked as Claude Code does: it must exist, be a folder, and not already be
+    within the chat's folder or one added before."""
+    path = path.strip().strip("\"'")
+    if not path:
+        raise ValueError("Usage: /add-dir <path>")
+    try:
+        folder = Path(path).expanduser()
+    except RuntimeError:
+        raise ValueError(f"Path {path} was not found.")
+    folder =(Path(chat["cwd"]) / folder if not folder.is_absolute() else folder).resolve()
+    if not folder.exists():
+        raise ValueError(f"Path {folder} was not found.")
+    if not folder.is_dir():
+        raise ValueError(f"{folder} is not a directory. Did you mean to add the parent directory {folder.parent}?")
+    for root in [chat["cwd"], *(chat.get("dirs") or [])]:
+        root = Path(root).resolve()
+        if folder == root or root in folder.parents:
+            raise ValueError(f"{folder} is already accessible within the existing working directory {root}.")
+    return str(folder)
+
+
 def retitle(chat):
     """Follow the title Claude Code gives the conversation, unless the tab was renamed by hand."""
     if chat["agent"] != "claude" or not chat["native"] or chat.get("manualTitle"):
@@ -679,6 +701,7 @@ def dispatch(db, action, p):
             elif not row and p.get("fork"):
                 original = read(db, p["fork"]["id"])
                 chat.update(agent=original["agent"], options=original["options"], title=original["title"],
+                            dirs=list(original.get("dirs") or []),
                             messages=original["messages"][:p["fork"]["index"]+1])
             assign(db, slot, chat)
         elif action == "resume":
@@ -694,6 +717,7 @@ def dispatch(db, action, p):
             # The old chat stays in history (resumable); this tab gets a blank one.
             next_chat = fresh(cwd, chat["agent"])
             next_chat["options"] = chat["options"]
+            next_chat["dirs"] = chat.get("dirs") or []
             release(chat)
             save(db, chat)
             assign(db, slot, next_chat)
@@ -705,6 +729,13 @@ def dispatch(db, action, p):
             chat["title"] = p["title"]
             # Only a rename made in the tab bar comes this way: it stops the title following the agent's.
             chat["manualTitle"] = True
+        elif action == "add_dir":
+            if not chat["messages"] and not chat["native"]:
+                chat["agent"] = p["agent"]
+            if chat["agent"] != "claude":
+                raise ValueError("/add-dir is only available with Claude.")
+            # The agent process starts again with the folder on its next turn (the session resumes).
+            chat["dirs"] = [*(chat.get("dirs") or []), working_dir(p["path"], chat)]
         elif action == "stop" and p.get("task"):
             # One background task, from its drawer: the turn (if any) goes on.
             if chat.get("worker"):

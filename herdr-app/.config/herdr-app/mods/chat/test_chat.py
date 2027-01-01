@@ -43,6 +43,24 @@ class Sessions(unittest.TestCase):
         self.assertEqual(self.call("state")["id"], new["id"])
         self.assertEqual(self.call("sessions", scope="project", query="remember")[0]["id"], old["id"])
 
+    def test_add_dir_takes_a_new_folder_and_refuses_the_rest(self):
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        other = Path(elsewhere.name).resolve()
+        (self.root / "inside").mkdir(); (self.root / "file").write_text("x")
+        add = lambda path, agent="claude", slot="a": bridge.dispatch(
+            self.db, "add_dir", dict(cwd=str(self.root), slot=slot, agent=agent, path=path))
+        self.assertEqual(add(str(other))["dirs"], [str(other)])
+        for path, message in [("", "Usage"), (str(other), "already accessible"), ("inside", "already accessible"),
+                              ("missing", "was not found"), ("file", "not a directory")]:
+            with self.assertRaisesRegex(ValueError, message):
+                add(path)
+        self.assertEqual(self.call("state")["dirs"], [str(other)])
+        self.assertEqual(self.call("clear")["dirs"], [str(other)])
+        self.call("open", slot="b")
+        with self.assertRaisesRegex(ValueError, "only available with Claude"):
+            add(str(other), agent="codex", slot="b")
+
     def test_stopping_one_background_task_keeps_the_turn(self):
         with patch("bridge.subprocess.Popen") as proc:
             proc.return_value.pid = os.getpid()
@@ -673,6 +691,19 @@ class Protocol(unittest.TestCase):
         # The turn is still the chat's: the next process takes it.
         self.assertIsNotNone(self.chat["job"])
         self.assertNotEqual(self.chat.get("sent"), self.chat["job"])
+
+    def test_added_folder_needs_a_new_process_that_is_given_it(self):
+        running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
+        def add(test):
+            with store.transaction(test.db):
+                chat = store.read(test.db, test.key)
+                chat["dirs"] = ["/tmp/other"]
+                store.save(test.db, chat)
+        self.run_claude([running, idle, add, turn_of("two")])
+        self.assertEqual(self.outcome, "respawn")
+        self.assertIsNotNone(self.chat["job"])
+        args = providers.claude_args(self.chat)[0]
+        self.assertEqual(args[args.index("--add-dir") + 1], "/tmp/other")
 
     def test_prompt_suggestions_after_the_turn_only(self):
         running, idle = ({"type":"system","subtype":"session_state_changed","state":s} for s in ("running", "idle"))
