@@ -23,7 +23,7 @@ export function goToSpace(space) {
 const local = (s) => !s.machine;
 export const spaceFor = (folder) => spaces().find(s => local(s) && s.folder === folder) ?? null;
 
-async function ensureSpace(cx, folder) {
+export async function ensureSpace(cx, folder) {
   const found = spaceFor(folder);
   if (found) return found;
   run("space.new", { folder });

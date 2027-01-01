@@ -30,6 +30,19 @@
       }
     },
     {
+      "id": "dashboard-bg",
+      "type": "block",
+      "content": {
+        "mod": "dashboard",
+        "props": {
+          "part": "background"
+        }
+      },
+      "size": {
+        "px": 0
+      }
+    },
+    {
       "id": "activities",
       "type": "stack",
       "active": "spaces-activity",
@@ -280,12 +293,12 @@
                   "resizable": false,
                   "children": [
                     {
-                      "id": "w-tasks",
+                      "id": "w-attention",
                       "type": "block",
                       "content": {
                         "mod": "dashboard",
                         "props": {
-                          "widget": "tasks"
+                          "widget": "attention"
                         }
                       }
                     }

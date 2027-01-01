@@ -7,7 +7,7 @@
 // copy gives it in props (module code is shared by the copies of a mod).
 
 import { layout, setShared, shared } from "herdr";
-import { findBody, firstWidget, neighbour } from "./grid.js";
+import { findBody, firstWidget, hasWidget, neighbour } from "./grid.js";
 
 const KEY = "dashboard.focus";
 const takers = new Map();
@@ -16,6 +16,11 @@ export const DIRECTIONS = ["left", "down", "up", "right"];
 export const onFocus = (slot, take) => { if (slot) takers.set(slot, take); };
 export const focusSlot = (slot) => takers.get(slot)?.();
 
-export const focusedWidget = () => shared(KEY) ?? firstWidget(findBody(layout()));
+// A stored widget the layout no longer places (renamed, removed) gives way to the first.
+export function focusedWidget() {
+  const body = findBody(layout());
+  const id = shared(KEY);
+  return id && hasWidget(body, id) ? id : firstWidget(body);
+}
 export const pick = (id) => { if (id && shared(KEY) !== id) setShared(KEY, id); };
 export const step = (id, direction) => pick(neighbour(findBody(layout()), id, direction));

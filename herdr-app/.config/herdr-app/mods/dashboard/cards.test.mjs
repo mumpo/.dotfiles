@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { add, addDays, groups, localDay, move, moveTo, nextMonday, prune, remove, rename, schedule, setNotes, toggle } from "./kit/todos.js";
+import { add, addDays, dismiss, groups, localDay, markSeen, move, moveTo, nextMonday, prune, reconcilePrs, remove, rename, schedule, setNotes, toggle, unseen } from "./kit/cards.js";
 
 const at = (d, h = 10) => new Date(2026, 11, d, h).getTime(); // December 2026: the 28th is a Monday
 const TODAY = "2026-12-29";
@@ -109,4 +109,70 @@ test("remove and prune", () => {
   ] };
   assert.deepEqual(ids(prune(doc, at(29)).items), ["recent", "open"]);
   assert.deepEqual(ids(remove(doc, "recent").items), ["old", "open"]);
+});
+
+// ---- PR cards ---------------------------------------------------------------
+
+const pr = (n, extra = {}) => ({ id: `o/r#${n}`, number: n, title: `PR ${n}`, head_oid: `sha${n}`, score: 50, ...extra });
+
+test("reconcile: new PRs land at the top of Today, by score, unseen", () => {
+  let doc = { items: [item("todo", TODAY)] };
+  doc = reconcilePrs(doc, [pr(1, { score: 30 }), pr(2, { score: 80 })], TODAY, at(29));
+  assert.deepEqual(ids(doc.items), ["pr:o/r#2", "pr:o/r#1", "todo"]);
+  assert.deepEqual(ids(groups(doc, TODAY).today), ["pr:o/r#2", "pr:o/r#1", "todo"]);
+  assert.equal(doc.items[0].kind, "pr");
+  assert.equal(doc.items[0].seen, false);
+  assert.equal(doc.items[0].date, TODAY);
+  assert.equal(unseen(doc), 2);
+});
+
+test("reconcile: existing cards keep their place, date and seen, and take fresh data", () => {
+  let doc = reconcilePrs({ items: [item("todo", TODAY)] }, [pr(1), pr(2)], TODAY, at(29));
+  doc = moveTo(doc, "pr:o/r#1", 2, TODAY);
+  doc = markSeen(doc, "pr:o/r#1");
+  doc = schedule(doc, "pr:o/r#2", "2027-01-04");
+  const next = reconcilePrs(doc, [pr(1, { title: "renamed" }), pr(2)], TODAY, at(30));
+  assert.deepEqual(ids(next.items), ids(doc.items));
+  const one = next.items.find(i => i.id === "pr:o/r#1");
+  assert.equal(one.pr.title, "renamed");
+  assert.equal(one.seen, true);
+  assert.equal(next.items.find(i => i.id === "pr:o/r#2").date, "2027-01-04", "a snoozed card stays snoozed");
+});
+
+test("reconcile: nothing new returns the same doc", () => {
+  const doc = reconcilePrs({ items: [] }, [pr(1)], TODAY, at(29));
+  assert.equal(reconcilePrs(doc, [pr(1)], TODAY, at(30)), doc);
+  const empty = { items: [item("todo", TODAY)] };
+  assert.equal(reconcilePrs(empty, [], TODAY), empty);
+});
+
+test("reconcile: cards the job no longer lists go, todos stay", () => {
+  const doc = reconcilePrs({ items: [item("todo", TODAY)] }, [pr(1), pr(2)], TODAY, at(29));
+  assert.deepEqual(ids(reconcilePrs(doc, [pr(2)], TODAY).items), ["pr:o/r#2", "todo"]);
+});
+
+test("dismiss holds until a new commit, then the card comes back unseen", () => {
+  let doc = reconcilePrs({ items: [] }, [pr(1)], TODAY, at(29));
+  doc = markSeen(doc, "pr:o/r#1");
+  doc = dismiss(doc, "pr:o/r#1");
+  assert.deepEqual(doc.items, []);
+  assert.deepEqual(doc.dismissed, { "pr:o/r#1": "sha1" });
+  assert.equal(reconcilePrs(doc, [pr(1)], TODAY), doc);
+  const back = reconcilePrs(doc, [pr(1, { head_oid: "sha1b" })], TODAY, at(30));
+  assert.deepEqual(ids(back.items), ["pr:o/r#1"]);
+  assert.equal(back.items[0].seen, false);
+  assert.deepEqual(back.dismissed, {});
+  // A dismissed PR the job stops listing is forgotten.
+  assert.deepEqual(reconcilePrs(doc, [], TODAY).dismissed, {});
+});
+
+test("PR cards: no checkbox, title or notes; seen once", () => {
+  const doc = reconcilePrs({ items: [] }, [pr(1)], TODAY, at(29));
+  assert.equal(toggle(doc, "pr:o/r#1"), doc);
+  assert.equal(rename(doc, "pr:o/r#1", "x").items[0].title, undefined);
+  assert.equal(setNotes(doc, "pr:o/r#1", "x").items[0].notes, undefined);
+  const seen = markSeen(doc, "pr:o/r#1");
+  assert.equal(unseen(seen), 0);
+  assert.equal(markSeen(seen, "pr:o/r#1"), seen);
+  assert.deepEqual(ids(prune(seen, at(29)).items), ["pr:o/r#1"]);
 });

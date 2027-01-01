@@ -1,4 +1,4 @@
-// Documents the dashboard owns (local tasks, dismissed items), kept next to
+// Documents the dashboard owns (attention cards, dismissed items), kept next to
 // the job caches. Updates are compare-and-swap: a write that lost a race with
 // another copy re-reads and applies the change again.
 
@@ -19,6 +19,8 @@ export async function updateDoc(name, fallback, change) {
     let value = JSON.parse(JSON.stringify(fallback));
     if (text) { try { value = JSON.parse(text); } catch { /* a broken file starts over from fallback */ } }
     const next = change(value);
+    // No change, no write: a write wakes every watcher of state/dashboard/.
+    if (next === value && text) return next;
     try {
       await writeTextFile(path(name), JSON.stringify(next, null, 2) + "\n", text);
       return next;

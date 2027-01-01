@@ -1,5 +1,9 @@
 # PRs that need my review
 
+> **Folded into Needs your attention** (`specs/attention.md`): PRs to review are
+> cards there, next to todos, not a widget of their own. This spec is kept for
+> its original intent.
+
 ## Goal
 See every PR waiting on me, and the ones I reviewed that have changed since,
 so nothing blocks a teammate because I missed a notification.

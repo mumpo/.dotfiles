@@ -33,6 +33,18 @@ export function grid(body) {
 
 export const firstWidget = (body) => grid(body)[0]?.[0]?.id ?? null;
 
+export const hasWidget = (body, id) => grid(body).some((col) => col.some((w) => w.id === id));
+
+// The props of the block placing widget `id` (its job overrides), or null.
+export function widgetProps(node, id) {
+  if (widgetOf(node) === id) return node.content.props;
+  for (const child of node?.children ?? []) {
+    const found = widgetProps(child, id);
+    if (found) return found;
+  }
+  return null;
+}
+
 // The widget `direction` of `id`, or null at an edge (the first widget when `id` isn't in the layout).
 export function neighbour(body, id, direction) {
   const g = grid(body);

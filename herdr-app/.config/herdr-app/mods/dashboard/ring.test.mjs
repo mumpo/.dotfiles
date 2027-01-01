@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { calMove, listAreas, listMove, listNormal, pageControl, pageMove } from "./kit/ring.js";
+import { calMove, dropIndex, listAreas, listMove, listNormal, pageControl, pageMove, pageStart } from "./kit/ring.js";
 
 const groups = { today: [{ id: "a" }, { id: "b" }], upcoming: [{ id: "c" }] };
 const areas = listAreas(groups);
@@ -46,6 +46,37 @@ test("the page: Tab between areas, j/k through everything, h past the first cont
   assert.equal(pageMove({ area: "bar", index: 0 }, "left"), null);
   assert.equal(pageMove({ area: "props", index: 1 }, "left"), null);
   assert.equal(pageControl({ area: "props", index: 1 }), "status");
+});
+
+test("a PR card's controls: no checkbox, a Review button; the control fits the row moved to", () => {
+  const mixed = listAreas({ today: [{ id: "t" }, { id: "p", kind: "pr" }], upcoming: [] });
+  assert.deepEqual(listMove(mixed, at("today", "p"), "right"), at("today", "p", "review"));
+  assert.deepEqual(listMove(mixed, at("today", "p"), "left"), at("today", "p"));
+  assert.deepEqual(listMove(mixed, at("today", "t", "check"), "down"), at("today", "p"), "no checkbox: the title");
+  assert.deepEqual(listMove(mixed, at("today", "p", "schedule"), "up"), at("today", "t", "schedule"));
+  assert.deepEqual(listNormal(mixed, at("today", "p", "check")), at("today", "p"));
+});
+
+test("a PR's page: the bar and Date, starting on Review", () => {
+  assert.deepEqual(pageStart("pr"), { area: "bar", index: 1 });
+  assert.deepEqual(pageStart("todo"), { area: "title", index: 0 });
+  assert.equal(pageControl({ area: "bar", index: 2 }, "pr"), "github");
+  assert.deepEqual(pageMove({ area: "bar", index: 3 }, "right", "pr"), { area: "bar", index: 3 });
+  assert.deepEqual(pageMove({ area: "bar", index: 1 }, "down", "pr"), { area: "props", index: 0 });
+  assert.deepEqual(pageMove({ area: "props", index: 0 }, "tab", "pr"), { area: "bar", index: 0 });
+  assert.equal(pageControl({ area: "notes", index: 0 }, "pr"), null);
+});
+
+test("dropIndex: a row passes a neighbour once its leading edge crosses the neighbour's middle", () => {
+  assert.equal(dropIndex([30, 30, 30], 0, 14), 0);
+  assert.equal(dropIndex([30, 30, 30], 0, 16), 1);
+  assert.equal(dropIndex([30, 30, 30], 0, 200), 2);
+  assert.equal(dropIndex([30, 30, 30], 2, -14), 2);
+  assert.equal(dropIndex([30, 30, 30], 2, -16), 1);
+  assert.equal(dropIndex([30, 30, 30], 2, -200), 0);
+  // A tall PR row below: the todo's bottom (30 + dy) passes its middle (30 + 23) after 23px.
+  assert.equal(dropIndex([30, 46, 30], 0, 22), 0);
+  assert.equal(dropIndex([30, 46, 30], 0, 24), 1);
 });
 
 test("the calendar: Tab switches zones; days move by one and by a week, not into the past", () => {

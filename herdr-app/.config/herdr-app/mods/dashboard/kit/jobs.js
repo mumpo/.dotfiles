@@ -9,12 +9,13 @@ import { parseDuration } from "./schedule.js";
 export const STATE = () => `${appHome()}/state/dashboard`;
 const SCRIPT = () => `${appHome()}/mods/dashboard/jobs/run-job.sh`;
 const BUSY = 75;
+const OFFLINE = 69;
 
 const DEFAULTS = {
   command: { timeout: "60s", whenHidden: "pause" },
   claude: { timeout: "15m", whenHidden: "run" },
 };
-const OVERRIDABLE = ["every", "at", "days", "timeout", "whenHidden", "model"];
+const OVERRIDABLE = ["every", "at", "days", "hours", "timeout", "whenHidden", "model"];
 
 // The widget's job with the layout block's props on top: the layout says how often.
 export function jobFor(widget, props) {
@@ -54,7 +55,7 @@ export async function runJob(id, job) {
   if (job.kind === "command") {
     const r = await exec(SCRIPT(), [...wrapper, "--", ...job.argv.map((a, i) => (i === 0 ? fromModDir(a) : a))],
       { timeout: Math.min(600_000, seconds * 1000 + 5000) });
-    return r.code === BUSY ? "busy" : r.code === 0 ? "ok" : "failed";
+    return r.code === BUSY ? "busy" : r.code === OFFLINE ? "offline" : r.code === 0 ? "ok" : "failed";
   }
   if (job.kind === "claude") {
     if (jobTerminal(id)) return "busy";

@@ -26,12 +26,15 @@ export function message(t, text, color) {
 }
 
 // state: the cache file (or null before the first run); running: a run is in flight.
+// offline: the last run was skipped for want of a network (the data is as it was).
 // focused: the widget with the keyboard, its body outlined in the accent.
-export function card(t, { id, title, icon, state, running, peek, focused, onRefresh, onPeek, body }) {
+export function card(t, { id, title, icon, state, running, offline, peek, focused, onRefresh, onPeek, body }) {
   const failed = state && state.ok === false;
   const status = running
     ? h_flex().gap(5).items_center().text_color(t.working)
       .child(svg("mods/dashboard/icons/spinner.svg").size(11).spin(900)).child("Updating")
+    : offline
+      ? div().id(`${id}-offline`).text_color(t.dim).tooltip(`Updated ${ago(state?.fetched_at)}`).child("Offline")
     : failed
       ? h_flex().gap(5).items_center().text_color(t.blocked).tooltip(state.error ?? "failed")
         .child(svg("mods/dashboard/icons/alert.svg").size(11)).child(`Failed ${ago(state.failed_at)}`)

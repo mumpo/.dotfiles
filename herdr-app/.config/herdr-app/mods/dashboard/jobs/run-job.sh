@@ -8,6 +8,7 @@
 # structured output. The cache <state-dir>/<id>.json is
 #   { ok, fetched_at, duration_ms, data, error, failures, failed_at }   (times: ms epoch)
 # A failure keeps the last good data and fetched_at. stderr goes to <id>.log.
+# Exit 69 (EX_UNAVAILABLE) means offline: the cache is left as it was, not a failure.
 # <id>.lock is a directory (mkdir is atomic): a second run exits 75 while it's fresh.
 set -uo pipefail
 
@@ -41,6 +42,7 @@ trap 'rm -rf "$lock" "$out"' EXIT
 "$@" < "$stdin" > "$out" 2> "$log"
 code=$?
 end=$(now_ms)
+[ $code -eq 69 ] && exit 69
 
 data=
 if [ $code -eq 0 ]; then
