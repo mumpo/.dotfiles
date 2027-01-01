@@ -419,7 +419,7 @@ export default class Chat extends View {
     this.hidden = chat.messages.length > 0; this.settled = false;
     this.options = {...chat.options};
     this.agent = chat.agent;
-    this.files = []; this.images = []; this.matches = []; this.edit = null;
+    this.files = []; this.images = []; this.matches = []; this.edit = null; this.walk = null;
     this.menu = null; this.confirm = null; this.expanded = {}; this.drawer = null; this.mcpOpen = false;
     this.input.set_value("");
     // A new copy (a restart, a reload) hasn't seen the tab's name yet: unless the tab was renamed by hand, put the
@@ -528,6 +528,7 @@ export default class Chat extends View {
     const value = this.input.value();
     const version = this.suggestionVersion = (this.suggestionVersion || 0) + 1;
     this.menu = null; this.matches = []; this.choice = 0;
+    if (this.walk?.shown === value) return cx.notify();
     const mention = !value.startsWith("!") && value.match(/(?:^|\s)@([^\s]*)$/);
     if (mention) {
       const query = mention[1];
@@ -813,7 +814,10 @@ export default class Chat extends View {
       return;
     }
     if (!this.menu && !this.confirm) {
-      if (event.key === "escape" && this.chat?.job) { this.stop(cx); cx.stop_propagation(); }
+      if ((event.key === "up" || event.key === "down") && !event.modifiers?.shift && !event.modifiers?.alt
+        && !event.modifiers?.platform && !event.modifiers?.control && this.recallPrompt(event.key === "up" ? -1 : 1, cx)) {
+        cx.stop_propagation(); cx.notify();
+      } else if (event.key === "escape" && this.chat?.job) { this.stop(cx); cx.stop_propagation(); }
       else if (event.key === "right" && !event.modifiers?.shift && !event.modifiers?.alt && !event.modifiers?.platform
         && !event.modifiers?.control && this.acceptSuggestion(cx)) { cx.stop_propagation(); cx.notify(); }
       return;
@@ -891,6 +895,28 @@ export default class Chat extends View {
     if (focused) this.input.focus();
     return true;
   }
+  // ↑/↓ on the composer's first/last line walk this chat's earlier prompts, like Claude Code's TUI; ↓ past the
+  // newest gives back what was being typed. Editing a recalled prompt leaves the walk, so the next ↑ starts at the newest.
+  recallPrompt(step, cx) {
+    if (!this.composerFocused || !this.chat || this.edit != null) return false;
+    const value = this.input.value(), {end} = this.input.selected_range();
+    const walk = this.walk && this.walk.shown === value ? this.walk : null;
+    if (step < 0 ? value.slice(0, end).includes("\n") : value.slice(end).includes("\n")) return false;
+    if (!walk && (step > 0 || (value && end !== 0))) return false;
+    // The list is fixed when the walk starts, so a prompt arriving mid-walk doesn't shift the positions.
+    const prompts = walk ? walk.prompts : this.chat.messages.filter(m => m.role === "user" || m.role === "shell")
+      .map(m => m.role === "shell" ? "!" + m.text : m.text).filter((text, i, all) => text && text !== all[i - 1]);
+    const at = walk ? walk.at + step : prompts.length - 1;
+    if (at < 0 || !prompts.length) return Boolean(walk);
+    const text = at >= prompts.length ? walk.draft : prompts[at];
+    this.walk = at >= prompts.length ? null : {at, prompts, draft: walk ? walk.draft : value, shown: text};
+    this.input.set_value(text);
+    // ↑ lands at the start so another ↑ keeps walking back; ↓ at the end.
+    const cursor = step < 0 ? 0 : text.length;
+    this.input.set_selected_range({start: cursor, end: cursor});
+    this.suggest(cx);
+    return true;
+  }
   // Tab or → on an empty composer takes the suggestion into it, without sending.
   acceptSuggestion(cx) {
     const text = this.promptSuggestion();
@@ -954,7 +980,7 @@ export default class Chat extends View {
       this.chat = await this.call("send", payload);
       setShared("chat.agent", this.agent); setShared("chat.agent." + this.space, this.agent);
       if (first && this.currentTitle() === "Chat") this.rename(this.chat.title);
-      this.input.set_value(""); this.images = []; this.files = []; this.edit = null;
+      this.input.set_value(""); this.images = []; this.files = []; this.edit = null; this.walk = null;
       this.followTail();
     });
   }
@@ -1830,7 +1856,7 @@ export default class Chat extends View {
       pops.context = panel;
     }
     if (this.edit != null) composer.child(button("Editing message · Cancel", cx => {
-      this.edit = null; this.input.set_value(""); this.images = []; this.files = []; cx.notify();
+      this.edit = null; this.walk = null; this.input.set_value(""); this.images = []; this.files = []; cx.notify();
     }));
     for (const group of [this.images,this.files]) group.forEach((s,i) =>
       composer.child(button((this.names[s] ?? s.split("/").pop()) + "  ×", cx => { group.splice(i,1); cx.notify(); }, "attachment-" + s)));
