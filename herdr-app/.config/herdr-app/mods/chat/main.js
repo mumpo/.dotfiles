@@ -213,6 +213,12 @@ export default class Chat extends View {
     this.step = 0;
     // InputState can't be created during render, so keep a pool (AskUserQuestion allows at most 4 questions).
     this.others = Array.from({length: 4}, () => InputState.new({placeholder: "Other…"}));
+    // Typing an "Other" answer to a single-choice question replaces the picked option.
+    this.others.forEach((input, i) => input.on("change", (_, cx) => {
+      if (!input.value().trim() || this.chat?.approval?.details?.questions?.[i]?.multiSelect || !this.picked[i]?.length) return;
+      this.picked[i] = [];
+      cx.notify();
+    }));
     // /resume modal: this.sessions is null while closed.
     this.sessions = null;
     this.sessionSearch = InputState.new({placeholder: "Search sessions"});
@@ -1704,8 +1710,8 @@ export default class Chat extends View {
               .border_color(on ? t.foreground : t.border).bg(on ? t.selected : t.background).cursor_pointer()
               .hover(s => s.bg(t.raised))
               .on_click((_, cx) => {
-                this.picked[i] = q.multiSelect ? (on ? picked.filter(l => l !== o.label) : [...picked, o.label]) : [o.label];
-                if (!q.multiSelect) this.otherInput(i).set_value("");
+                this.picked[i] = q.multiSelect ? (on ? picked.filter(l => l !== o.label) : [...picked, o.label]) : on ? [] : [o.label];
+                if (!q.multiSelect && !on) this.otherInput(i).set_value("");
                 cx.notify();
               })
               .child(div().mt(2).size(14).flex_none().rounded(q.multiSelect ? 3 : 7).border(1).border_color(on ? t.foreground : t.dim)
